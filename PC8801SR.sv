@@ -76,6 +76,7 @@ parameter CONF_STR = {
 	"P2-;",
 	"P2OQR,RAM,Fx (SR/FR/FH/FA),Mx (MR/MH/MA/MC),512KB,1MB;",
 	"P2FC1,ROM,Dictionary ROM;",
+	"P2FC0,ROM,BIOS ROM;",
 	"P2-;",
 	"P2OK,Input,Joypad,Mouse;",
 	"P2ON,Keyboard layout,JP,US;",
@@ -705,13 +706,15 @@ wire ldr_ack;
 reg ldr_wr = 0;
 reg ldr_end = 0;
 reg ldr_done = 0;
-wire ldr_idx0 = (ioctl_index == 16'h0000);
+wire ldr_idx0 = (ioctl_index == 16'h0000);	// boot.rom, or FC0 in CONF_STR
 wire ldr_idx1 = (ioctl_index[5:0] == 6'd1);	// FC1 in CONF_STR
 wire ldr_in1 = ~|ioctl_addr[24:19];	// within the 512KB of the dictionary
 // The dictionary is used only when the file is 512KB: its last byte came and
 // nothing after it. Main_MiSTer sends it at start before boot.rom, so before
-// the CPU runs. A file chosen while the core runs comes after ldr_done and is
-// not taken until the core is loaded again.
+// the CPU runs. It also comes before a BIOS ROM chosen in the OSD, as FC1 is
+// before FC0 in CONF_STR: Main sends them in that order and ldr_done is set
+// at the end of the first index 0 download. A file chosen while the core runs
+// comes after ldr_done and is not taken until the core is loaded again.
 reg ldr_jisyo = 0;
 reg jisyo_last = 0;
 reg jisyo_over = 0;
@@ -724,7 +727,8 @@ always @(posedge clk_sys) begin
 	if(~old_ack & ldr_ack & ldr_wr) ldr_wr <= 0;
 	// The address and data are held until the write is acknowledged: at the end
 	// of the download hps_io moves ioctl_addr on without waiting for ioctl_wait.
-	// boot.rom (index 0) and the dictionary ROM of the MA chosen in the OSD
+	// boot.rom or the BIOS ROM chosen in the OSD (FC0: index 0, and Main does not
+	// send boot.rom then), and the dictionary ROM of the MA chosen in the OSD
 	// (FC1: index 1 in the low 6 bits, the extension number above them).
 	if(ioctl_wr & ~ldr_done & (ldr_idx0 | (ldr_idx1 & ldr_in1))) begin
 		ldr_wr <= 1;

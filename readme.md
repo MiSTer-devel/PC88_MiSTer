@@ -19,7 +19,7 @@ This is the port of the [PC8801 MKII SR](http://fpga8801.seesaa.net/category/212
 
 ## Installation
 Copy the PC88_\*.rbf file to the root of the SD card. Create a **PC8801** folder on the root/games of the card, and place PC8801 floppies (\*.D88) inside this folder. 
-- boot.rom = PC8801 MKII SR BIOS file.  Required to start the core.
+- boot.rom = PC8801 MKII SR BIOS file.  Required to start the core, unless a BIOS ROM is chosen in the OSD (see BIOS ROM below).
 
 ## How to build the boot.rom
 
@@ -40,6 +40,10 @@ copy /b mk2sr_n88.rom+mk2sr_n80.rom+mk2sr_n88_0.rom+n88_1.rom+n88_2.rom+n88_3.ro
 The resulting boot.rom is 393216 bytes, CRC32 7E4F92C3 (MD5 9f3ec09d19a0768f01fdbf2826ed3253).
 
 There are several revisions of the N88 4th-0 ROM. Use the one listed above (710A63EC): with 61984BAB, some software does not run correctly (#35, #72).
+
+## BIOS ROM (optional)
+
+A file with the same layout as boot.rom can be chosen in the OSD under Hardware > BIOS ROM, for example to switch between the ROMs of several models. It is used instead of boot.rom, which is then not needed. The OSD remembers the file and the core loads it at every start; a file chosen while the core runs is used from the next time the core is loaded. Press Backspace in the file list to clear the choice; boot.rom is used again from the next time the core is loaded. The OSD does not list files named boot.rom or boot0.rom to boot9.rom, so give the file another name ending in .rom. If the remembered file is moved or renamed, the core does not start: choose the file again in the OSD, or, when the OSD is not shown (VGA without the scaler, or Direct Video), delete config/PC8801.f0, put boot.rom in place and load the core again.
 
 ## Dictionary ROM (optional)
 
