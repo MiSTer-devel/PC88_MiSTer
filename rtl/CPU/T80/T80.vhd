@@ -177,6 +177,8 @@ architecture rtl of T80 is
 	signal Halt_FF              : std_logic;
 	signal BusReq_s             : std_logic := '0';
 	signal BusAck               : std_logic := '0';
+	signal INT_h                : std_logic := '1';	-- INT_n at the end of the cycle the bus was given away after
+	signal INT_x                : std_logic;
 	signal ClkEn                : std_logic;
 	signal NMI_s                : std_logic;
 	signal IStatus              : std_logic_vector(1 downto 0);
@@ -402,6 +404,9 @@ begin
 			F_Out   => F_Out);
 
 	ClkEn <= CEN and not BusAck;
+	-- As a Z80, an interrupt is looked for at the end of the instruction, before the bus is given away: one that comes
+	-- while the bus is away waits for the next instruction
+	INT_x <= INT_h when BusAck = '1' else INT_n;
 
 	T_Res <= '1' when TState = unsigned(TStates) else '0';
 
@@ -1368,6 +1373,9 @@ begin
 
 				if CEN = '1' then
 					BusReq_s <= not BUSRQ_n;
+					if BusAck = '0' then
+						INT_h <= INT_n;
+					end if;
 					Auto_Wait_t2 <= Auto_Wait_t1;
 					if T_Res = '1' then
 						Auto_Wait_t1 <= '0';
@@ -1435,7 +1443,7 @@ begin
 										NMI_s    <= '0';
 										NMICycle <= '1';
 										IntE_FF1 <= '0';
-									elsif IntE_FF1 = '1' and INT_n='0' and Prefix = "00" and SetEI = '0' then
+									elsif IntE_FF1 = '1' and INT_x='0' and Prefix = "00" and SetEI = '0' then
 										IntCycle <= '1';
 										IntE_FF1 <= '0';
 										IntE_FF2 <= '0';
