@@ -5,11 +5,11 @@ library IEEE;
 use IEEE.std_logic_1164.all;
 
 --Adds wait states to CPU reads and writes of graphic VRAM selected for direct
---access (5Ch-5Eh) in V1S and N, as measured on a real FH.
+--access (5Ch-5Eh) in V1S and N.
 --While graphic VRAM is selected and displayed (STR high), it waits 4 states at
---8MHz in 24kHz timing and 3 in the others, at 4MHz 2 in 24kHz timing and 1.8 in
---the others (2,2,1,2,2, one step per access), fitted to GVRAM read and write
---loops on a MA2, on top of the stops by the bus request in PC88MiSTer.
+--8MHz, and at 4MHz 2 in 24kHz timing and 1.8 in the others (2,2,1,2,2, one step
+--per access), fitted to GVRAM read and write loops on a MA2, on top of the stops
+--by the bus request in PC88MiSTer. 31kHz has the values of 15kHz.
 --Otherwise it waits 2 states at 8MHz and none at 4MHz, as on a real FH.
 --Only ce_f samples where no other wait holds the CPU are counted, so these
 --waits add to the others. Once the CPU has seen WAIT_n high in an access, the
@@ -40,8 +40,7 @@ signal	lsel	:std_logic;
 signal	done	:std_logic;	-- the CPU has passed the wait in this access
 signal	kok		:std_logic;	-- this access began with STR high
 begin
-	target<=	4 when FAST='1' and STR='1' and T24='1' else
-				3 when FAST='1' and STR='1' else
+	target<=	4 when FAST='1' and STR='1' else
 				2 when FAST='1' else
 				1 when STR='1' and T24='0' and k=2 else
 				2 when STR='1' else
