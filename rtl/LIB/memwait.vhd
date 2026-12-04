@@ -4,12 +4,12 @@
 library IEEE;
 use IEEE.std_logic_1164.all;
 
---Keeps the memory wait of the 8MHz CPU while GVSTRETCH slows it down.
+--Gives the memory wait of the 8MHz CPU to posted writes.
 --A real FH at 8MHz waits one state on every memory read, write and opcode
---fetch. The core gets that wait from SDRAM, which ends in real time, so it is
---lost when the CPU clock is slowed. This adds one wait state per memory cycle,
---counting ce_f samples already held by SDRAM (SDWAIT) toward it so the two
---never add up. Samples held by OTHERWAIT are not counted and not waited on.
+--fetch. The core gets that wait from SDRAM, which does not hold a posted
+--write. This adds one wait state to such a cycle, counting ce_f samples
+--already held by SDRAM (SDWAIT) toward it so the two never add up. Samples
+--held by OTHERWAIT are not counted and not waited on.
 --Once the CPU has passed the wait in a cycle, it stays off until the cycle
 --ends, even if en changes.
 entity MEMWAIT is

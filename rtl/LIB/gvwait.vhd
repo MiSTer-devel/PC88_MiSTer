@@ -39,9 +39,7 @@ use IEEE.numeric_std.all;
 --of up to 3.5% either way, new for every access. Only the width of the window
 --shows in the waits, not where it sits, so it is put at phase 0.
 --This was measured in V2; the other modes that use these waits take the same
---rule. As ph counts ce_f, it falls behind the real text clock while GVSTRETCH
---slows the CPU in V1S and N. en is low all that time, so no wait here is taken
---then; only the phase moves.
+--rule.
 --In 24kHz timing at 4MHz the FH also waits one more state on some drawn
 --accesses, by the same kind of window on its own 8-dot text clock (1.51757 CPU
 --states from the nominal crystals), 16% wide. There the window opens only on
