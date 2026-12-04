@@ -299,12 +299,7 @@ component T80a_ce
         D           : inout std_logic_vector(7 downto 0);
         DOUT        : out std_logic_vector(7 downto 0);
         CE_R        : in std_logic;
-        CE_F        : in std_logic;
-        M1T5        : out std_logic;
-        M1T6        : out std_logic;
-        MRD         : out std_logic;
-        MCYC        : out std_logic_vector(2 downto 0);
-        BUSST       : out std_logic
+        CE_F        : in std_logic
     );
 end component;
 
@@ -700,24 +695,7 @@ port(
 	ce_f	:in std_logic;
 	rstn	:in std_logic;
 
-	VT24	:in std_logic;
 	T24		:in std_logic
-);
-end component;
-
-component BUSWAIT
-port(
-	SEL		:in std_logic;
-	IOSEL	:in std_logic;
-	OTHERWAIT	:in std_logic;
-	FAST	:in std_logic;
-	en		:in std_logic;
-
-	WAITn	:out std_logic;
-
-	clk		:in std_logic;
-	ce_f	:in std_logic;
-	rstn	:in std_logic
 );
 end component;
 
@@ -734,29 +712,6 @@ port(
 	clk		:in std_logic;
 	ce_f	:in std_logic;
 	rstn	:in std_logic
-);
-end component;
-
-component GVSTRETCH
-port(
-	ce_r_in	:in std_logic;
-	ce_f_in	:in std_logic;
-	STR		:in std_logic;
-	FAST	:in std_logic;
-
-	ce_r	:out std_logic;
-	ce_f	:out std_logic;
-
-	clk		:in std_logic;
-	rstn	:in std_logic;
-
-	T24		:in std_logic;
-	IOC		:in std_logic;
-	T5		:in std_logic;
-	T6		:in std_logic;
-	TXA		:in std_logic;
-	MRD		:in std_logic;
-	MCYC	:in std_logic_vector(2 downto 0)
 );
 end component;
 
@@ -1000,7 +955,6 @@ port(
 	V1S			:in std_logic;
 	VMODE		:in std_logic;
 	CPUMD		:in std_logic;
-	GVSTR		:in std_logic;
 	VT24		:in std_logic;
 	VT15		:in std_logic;
 	TSET		:in std_logic_vector(18 downto 0);
@@ -1046,10 +1000,7 @@ port(
 	DMSPA		:in std_logic_vector(15 downto 0);
 	DMRSA		:in std_logic_vector(15 downto 0);
 	
-	CPUBUS		:in std_logic;
-	CPUM1n		:in std_logic;
 	CPUCE		:in std_logic;
-	CPUBUSST	:in std_logic;
 	CRTRST		:in std_logic;
 	CRTCON		:in std_logic;
 	DMAON		:in std_logic;
@@ -1921,25 +1872,24 @@ signal	MEMEN		:std_logic;
 signal	M1_HOLD		:std_logic;
 signal	G_PLANESEL	:std_logic;
 signal	GVSTR		:std_logic;
-signal	CPUM1T5		:std_logic;
-signal	CPUM1T6		:std_logic;
-signal	CPUMRD		:std_logic;
-signal	CPUMCYC		:std_logic_vector(2 downto 0);
-signal	CPUBUSST	:std_logic;
-signal	GVSTXA		:std_logic;
-signal	GVSTRr		:std_logic;
+signal	GVSTRsel	:std_logic;	-- GVSTR without the vertical retrace
 signal	GVS_WAITn	:std_logic;
-signal	BUS_WAITn	:std_logic;
-signal	BUSSEL,BUSIOSEL	:std_logic;
-signal	BUSWEN	:std_logic;
-signal	GVSIOC,GVSACK	:std_logic;
-signal	BUS_other	:std_logic;
+signal	BUSSEL		:std_logic;
+signal	BUSSELr		:std_logic	:='0';
+signal	BUSRQ_nc	:std_logic;	-- BUSRQ_n with the window
 signal	GVSEN		:std_logic;
 signal	IDAT_INTC	:std_logic_vector(7 downto 0);
 signal	INTC_OE		:std_logic;
 signal	HRTC		:std_logic;
 signal	VRTC		:std_logic;
 signal	HRTCr		:std_logic;
+signal	pHRTC		:std_logic	:='0';
+signal	GVWCNT		:integer range 0 to 2047	:=0;
+signal	GVWLEN,GVWSHL	:integer range 0 to 2047;
+signal	GVWIN		:std_logic	:='0';	-- the window is open
+signal	GVWSHB		:std_logic	:='0';	-- the horizontal retrace is short: open all the time
+signal	GVWALT		:std_logic	:='0';	-- 31kHz: a line without a window is next
+signal	GVARM,GVHLD	:std_logic	:='0';	-- the window holds from the next bus cycle on, and holds now
 signal	VRTCr		:std_logic;
 signal	CRTC_VMODE	:std_logic;
 signal	cV1S		:std_logic;
@@ -2079,7 +2029,6 @@ signal	KANJI2RD	:std_logic;
 signal	cpuclkb,subclkb	:std_logic;
 signal	subce_r,subce_f	:std_logic;
 signal	cpuce_r,cpuce_f	:std_logic;
-signal	cpuce_r0,cpuce_f0	:std_logic;
 -- CPU_rstn with its release synchronised to rclk, for the CPU side on rclk
 signal	CPU_rstnrm,CPU_rstnr	:std_logic;
 
@@ -2390,7 +2339,7 @@ begin
 		WAIT_n	=>WAIT_n,
 		INT_n	=>INT_n,
 		NMI_n	=>NMI_n,
-		BUSRQ_n	=>BUSRQ_n,
+		BUSRQ_n	=>BUSRQ_nc,
 		M1_n	=>M1_n,
 		MREQ_n	=>MREQ_np,
 		IORQ_n	=>IORQ_np,
@@ -2403,12 +2352,7 @@ begin
 		D		=>CPUDAT,
 		DOUT	=>CPUDAT_W,
 		CE_R	=>cpuce_r,
-		CE_F	=>cpuce_f,
-		M1T5	=>CPUM1T5,
-		M1T6	=>CPUM1T6,
-		MRD		=>CPUMRD,
-		MCYC	=>CPUMCYC,
-		BUSST	=>CPUBUSST
+		CE_F	=>cpuce_f
 	);
 
 	IORQ_n	<=IORQ_np	when BUSACK_n='1' else '1';
@@ -2740,8 +2684,8 @@ port map(
 		SUBCLK			=>subclkb,
 		SUBCE_R			=>subce_r,
 		SUBCE_F			=>subce_f,
-		CPUCE_R			=>cpuce_r0,
-		CPUCE_F			=>cpuce_f0,
+		CPUCE_R			=>cpuce_r,
+		CPUCE_F			=>cpuce_f,
 
 		ALURD0			=>GRDAT0,
 		ALURD1			=>GRDAT1,
@@ -2949,7 +2893,7 @@ port map(
 	TCROSS_ce<='1' when VT24='1' else vid_ce3;
 
 	--TRAMCONV runs on rclk and takes a step 4 times in 15 clocks: 20.24MHz. Its step
-	--counts (the V1S bus hold) are set for this step rate.
+	--counts are set for this step rate.
 	process(rclk)begin
 		if(rclk' event and rclk='1')then
 			if(tcnvcnt=14)then
@@ -2999,7 +2943,6 @@ port map(
 	V1S			=>TCNV_V1S,
 	VMODE		=>CRTC_VMODE,
 	CPUMD		=>TCNV_CPUMD,
-	GVSTR		=>GVSTRr,
 	VT24		=>VT24,
 	VT15		=>VT15,
 	TSET		=>CRTC_TSET,
@@ -3045,10 +2988,7 @@ port map(
 	DMSPA		=>TDMA_SPA,
 	DMRSA		=>TDMA_RSA,
 	
-	CPUBUS		=>BUSSEL,
-	CPUM1n		=>M1_n,
 	CPUCE		=>cpuce_r,
-	CPUBUSST	=>CPUBUSST,
 	CRTRST		=>CRTC_RST,
 	CRTCON		=>CRTCen,
 	DMAON		=>TDMAEN,
@@ -3139,7 +3079,7 @@ port map(
 				TRAM_WAITn when TRAM_CE='1' else
 				(not RAM_WAIT) and KNJ_WAITn when KANJI1RD='1' or KANJI2RD='1' else
 				IO_WAIT and SLOW_WAITn;
-	WAIT_n<=WAIT_nb and M1_WAITn and MEM_WAITn and GV_WAITn and GVS_WAITn and BUS_WAITn;
+	WAIT_n<=WAIT_nb and M1_WAITn and MEM_WAITn and GV_WAITn and GVS_WAITn;
 
 	
 	process(clk21m,srstn21)begin
@@ -3403,54 +3343,71 @@ port map(
 	GVQEN<='1' when T24='1' and cHS='1' and GRAPHEN='1' else '0';
 	GVWQ0	:GVWQ port map(GVSEL,WR_n,CPUMD,GVQEN,GVQWAIT,HRTCr,VRTCr,rclk,cpuce_f,CPU_rstnr);
 	GVW		:GVWAIT port map(GVSEL,GV_M1W,CPUMD,GVEN,GV_WAITn,rclk,cpuce_f,CPU_rstnr,GVRET,GVQWAIT,VT15,T24,LOWRES,HRTCr);
-	-- V1S and N slow down the whole CPU while graphic VRAM is selected for
-	-- direct access (5Ch-5Eh) and the graphic screen is being displayed,
-	-- as measured on a real FH. Every user of cpuce_r/cpuce_f gets the
-	-- slowed enables.
-	GVSTR<='1' when cV1S='1' and G_PLANESEL='1' and GVAM='0' and GRAPHEN='1' and VRTCr='0' and GHSMv='0' else '0';
-	-- I/O read or write cycles. IORQ_n sets the window, as T80 releases
-	-- WR_n half a T before IORQ_n on I/O writes. An interrupt acknowledge
-	-- is left out as a whole: T80 raises M1_n there half a T before IORQ_n,
-	-- so GVSACK keeps it out until IORQ_n goes high. The sound ports with
-	-- their own wait (FMWSEL) are left out: on a real FH an IN A,(44h)
-	-- costs less than an IN A,(40h) or an OUT (10h),A.
+	-- V1S and N stop the CPU while graphic VRAM is selected for direct access
+	-- (5Ch-5Eh) and the graphic screen is being displayed, except in a window
+	-- at the head of each line, as measured on a MA2. The CPU is stopped by its
+	-- bus request, so it stops at the end of a machine cycle, not inside one. The
+	-- bus cycle after the OUT that selects graphic VRAM still goes, unless a byte
+	-- of the text DMA comes before it.
+	GVSTRsel<='1' when cV1S='1' and G_PLANESEL='1' and GVAM='0' and GRAPHEN='1' and GHSMv='0' else '0';
+	GVSTR<=GVSTRsel and not VRTCr;
+	BUSSEL<='1' when (MREQ_n='0' or IORQ_n='0') and (RD_n='0' or WR_n='0' or M1_n='0') else '0';	-- (M1_n: an interrupt acknowledge)
 	process(rclk)begin
 		if(rclk' event and rclk='1')then
-			if(IORQ_n='1')then
-				GVSACK<='0';
-			elsif(M1_n='0')then
-				GVSACK<='1';
+			BUSSELr<=BUSSEL;
+			if(GVSTRsel='0')then
+				GVARM<='0';
+			elsif((BUSSEL='1' and BUSSELr='0') or BUSACK_n='0')then
+				GVARM<='1';
+			end if;
+			GVHLD<=GVARM and GVSTR and not GVWIN;
+		end if;
+	end process;
+	BUSRQ_nc<=BUSRQ_n and not GVHLD;
+	-- The window, in rclk from the start of HRTC. A line of 31kHz is half a line
+	-- of 15kHz, so there the 15kHz window opens on every second line, from the
+	-- first displayed one. With a short horizontal retrace a MA2 does not stop
+	-- the CPU at all.
+	GVWLEN<=404 when T24='1' and CPUMD='0' else 405 when T24='1' else 933 when CPUMD='0' else 932;
+	GVWSHL<=534 when T24='1' else 1124 when VT15='1' else 0;
+	process(rclk)begin
+		if(rclk' event and rclk='1')then
+			pHRTC<=HRTCr;
+			if(VT24='1' or VRTCr='1')then
+				GVWALT<='0';
+			elsif(HRTCr='1' and pHRTC='0')then
+				GVWALT<=not GVWALT;
+			end if;
+			if(HRTCr='1' and pHRTC='0' and GVWALT='0')then
+				GVWCNT<=0;
+			elsif(GVWCNT/=2047)then
+				GVWCNT<=GVWCNT+1;
+			end if;
+			if(HRTCr='0' and pHRTC='1')then
+				if(GVWCNT<GVWSHL)then
+					GVWSHB<='1';
+				else
+					GVWSHB<='0';
+				end if;
+			end if;
+			if(GVWCNT<GVWLEN or GVWSHB='1')then
+				GVWIN<='1';
+			else
+				GVWIN<='0';
 			end if;
 		end if;
 	end process;
-	GVSIOC<='1' when IORQ_n='0' and M1_n='1' and GVSACK='0' and FMWSEL='0' else '0';
-	GVS		:GVSTRETCH port map(cpuce_r0,cpuce_f0,GVSTR,CPUMD,cpuce_r,cpuce_f,rclk,CPU_rstnr,T24,GVSIOC,CPUM1T5,CPUM1T6,GVSTXA,CPUMRD,CPUMCYC);
-	GVSTXA<=CRTCen and TDMAEN and not TCNV_DU;
-	--TRAMCONV takes GVSTR from this register, as for VRTCr.
-	process(rclk)begin
-		if(rclk' event and rclk='1')then
-			GVSTRr<=GVSTR;
-		end if;
-	end process;
-	-- Keeps the 8MHz memory wait of a real FH while slowed down, and gives it
-	-- to posted writes, which SDRAM no longer holds.
+	-- Gives the 8MHz memory wait of a real FH to posted writes, which SDRAM
+	-- does not hold.
 	MEMSEL<='1' when MREQ_n='0' and (RD_n='0' or WR_n='0') else '0';
 	PWSEL<='1' when RAM_POST='1' and RAM_CE='1' and WR_n='0' else '0';
-	MEMEN<=(GVSTR or PWSEL) and CPUMD;
+	MEMEN<=PWSEL and CPUMD;
 	M1_HOLD<=not M1_WAITn;
 	MEMW	:MEMWAIT port map(MEMSEL,WAIT_other,M1_HOLD,MEMEN,MEM_WAITn,rclk,cpuce_f,CPU_rstnr);
 	-- Wait states on graphic VRAM reads and writes in V1S and N with direct
 	-- access, as measured on a real FH. GVWAIT above covers the ALU.
 	GVSEN<='1' when cV1S='1' and GVAM='0' and GHSMv='0' else '0';
-	GVSW	:GVSWAIT port map(GVSEL,GV_other,CPUMD,GVSTR,GVSEN,GVS_WAITn,rclk,cpuce_f,CPU_rstnr,VT24,T24);
-	-- While slowed down at 4MHz, a real FH also waits on every bus cycle
-	-- (BUSWAIT), after all the other waits. At 8MHz the text row transfers
-	-- in TRAMCONV give that part.
-	BUSSEL<='1' when (MREQ_n='0' or IORQ_n='0') and (RD_n='0' or WR_n='0') else '0';
-	BUSIOSEL<=not IORQ_n;
-	BUS_other<=not (WAIT_nb and M1_WAITn and MEM_WAITn and GV_WAITn and GVS_WAITn);
-	BUSWEN<=GVSTR and not CPUMD;
-	BUSW	:BUSWAIT port map(BUSSEL,BUSIOSEL,BUS_other,CPUMD,BUSWEN,BUS_WAITn,rclk,cpuce_f,CPU_rstnr);
+	GVSW	:GVSWAIT port map(GVSEL,GV_other,CPUMD,GVSTR,GVSEN,GVS_WAITn,rclk,cpuce_f,CPU_rstnr,T24);
 	
 	process(rclk,srstn)begin
 		if(srstn='0')then

@@ -6,49 +6,6 @@ use work.VIDEO_TIMING_pkg.all;
 
 entity TRAMCONV is
 generic(
-	--V1S: steps (ce, 20.24MHz) the bus is held per text row, at 4MHz and 8MHz
-	V1SHOLD4	:integer	:=3811;
-	V1SHOLD8	:integer	:=3365;
-	--Same, for rows taken while the CPU is slowed down by GVSTR
-	V1SHOLD4S	:integer	:=2384;
-	V1SHOLD8S	:integer	:=2775;
-	--24kHz and 15kHz timing: the same per row, and per row while slowed down
-	--(V1SHOLD4N/8N are fitted to the time a FH loses per row at 20.24MHz)
-	V1SHOLD4N	:integer	:=3639;
-	V1SHOLD8N	:integer	:=3181;
-	V1SHOLD4S24	:integer	:=2712;
-	V1SHOLD8S24	:integer	:=2811;
-	V1SHOLD4S15	:integer	:=2293;
-	V1SHOLD8S15	:integer	:=2629;
-	--The holds above are for a row of 120 bytes (80 characters, 20 attributes). A row
-	--of fewer bytes is held V1SBYTE4/16 (4MHz) or V1SBYTE8/16 (8MHz) steps shorter
-	--for each byte it lacks, longer for each byte over (a FH: the CPU gains 1.30us and
-	--1.105us a byte, in 24kHz and 15kHz alike; the time freed runs at the V1S speed of
-	--the display, so the hold changes by more). Not for rows taken while the CPU is
-	--slowed down.
-	V1SBYTE4	:integer	:=486;
-	V1SBYTE8	:integer	:=427;
-	--8MHz: a row taken while the CPU is slowed down is followed by up to SHNUM
-	--short holds, SHPERIOD steps apart from the row request plus 0 to
-	--2**SHJITBITS-1 steps; each ends SHDW steps after its own request, or 2 steps
-	--after the grant if that is later (the CPU runs on until its M cycle ends)
-	SHNUM		:integer	:=24;
-	SHPERIOD	:integer	:=344;
-	SHJITBITS	:integer	:=9;
-	SHDW15		:integer	:=78;
-	SHDW24		:integer	:=94;
-	SHDW31		:integer	:=83;
-	--8MHz: a row taken while the CPU is not slowed down is held M1GAIN/16 steps
-	--longer for each M1 above M1BASE among the last 128 CPU bus cycles
-	M1BASE		:integer	:=60;
-	M1GAIN		:integer	:=6;
-	--8MHz: and ODDG1/16 or ODDG3/16 steps longer for each CPU bus cycle in the last
-	--full 256 CPU T whose time to the next bus cycle is 1 or 3 T modulo 4 (MA2: a
-	--bus cycle of an odd number of T costs the CPU more while the display runs),
-	--less ODDBASE steps
-	ODDG1		:integer	:=85;
-	ODDG3		:integer	:=107;
-	ODDBASE		:integer	:=147;
 	--V1S: channel 2 off for DUCLK* clocks of the display while the CRTC runs is a DMA
 	--underrun: no text and no transfer until the next CRTC command. 4MHz 15kHz 200us,
 	--others 400us (a real PC-8801FH: 4MHz 15kHz underruns from about half a row of
@@ -77,7 +34,6 @@ port(
 	V1S			:in std_logic	:='0';	-- 1:V1S mode
 	VMODE		:in std_logic	:='1';	-- text row height (rclk) 1:16 rasters 0:20
 	CPUMD		:in std_logic	:='0';	-- 0:4MHz 1:8MHz
-	GVSTR		:in std_logic	:='0';	-- 1:the CPU is slowed down (rclk)
 	VT24		:in std_logic	:='0';	-- 1:24kHz or 15kHz timing (rclk)
 	VT15		:in std_logic	:='0';	-- 1:15kHz timing (rclk)
 	TSET		:in std_logic_vector(18 downto 0)	:=(others=>'0');	-- 24kHz, 15kHz: rows-1, height-1, first request line (rclk)
@@ -127,10 +83,7 @@ port(
 	DMSPA		:in std_logic_vector(15 downto 0)	:=(others=>'0');
 	DMRSA		:in std_logic_vector(15 downto 0)	:=(others=>'0');
 	
-	CPUBUS		:in std_logic	:='0';	-- a CPU bus cycle (BUSSEL)
-	CPUM1n		:in std_logic	:='1';
 	CPUCE		:in std_logic	:='0';	-- a CPU T
-	CPUBUSST	:in std_logic	:='0';	-- the first T of a CPU bus cycle
 	CRTRST		:in std_logic	:='0';	-- toggles on each CRTC RESET command (CRTCREGS)
 	CRTCON		:in std_logic	:='1';	-- the CRTC display is started
 	DMAON		:in std_logic	:='1';	-- 8257 channel 2 is enabled
@@ -168,7 +121,7 @@ signal	FIXVAL		:std_logic_vector(8 downto 0);
 signal	NXTATR	:std_logic_vector(7 downto 0);
 signal	CHARCNT	:integer range 0 to LINECHARS-1;
 signal	LINECNT	:integer range 0 to ROWCAP;
-type STATE_T is(ST_IDLE,ST_GETBUS,ST_RDTXT,ST_RDTXT1,ST_WRTXT,ST_RDATR,ST_RDATR1,ST_RDATR2,ST_RDATR3,ST_SETATR,ST_SETATR1,ST_SETATR2,ST_RELBUS,ST_WAITREL,ST_SKIPATR,ST_NOATTR,ST_HOLD,ST_BLANK,ST_BLANK1,ST_BLANK2,ST_NBR,ST_NBR1,ST_NBR2,ST_NBR3,ST_STPCK,ST_STPCK1);
+type STATE_T is(ST_IDLE,ST_GETBUS,ST_RDTXT,ST_RDTXT1,ST_WRTXT,ST_RDATR,ST_RDATR1,ST_RDATR2,ST_RDATR3,ST_SETATR,ST_SETATR1,ST_SETATR2,ST_RELBUS,ST_WAITREL,ST_SKIPATR,ST_NOATTR,ST_BLANK,ST_BLANK1,ST_BLANK2,ST_NBR,ST_NBR1,ST_NBR2,ST_NBR3,ST_STPCK,ST_STPCK1,ST_BF,ST_BF1,ST_BFE,ST_BFA);
 signal	STATE	:STATE_T;
 --signal	STATE	:integer range 0 to 12;
 --	constant ST_IDLE	:integer	:=0;
@@ -191,7 +144,7 @@ signal	rTMODE		:std_logic;
 signal	COL			:std_logic_vector(7 downto 0);
 signal	RDDAT		:std_logic_vector(7 downto 0);
 signal	RDADR		:std_logic_vector(15 downto 0);
-signal	waitcount	:integer range 0 to 5;
+signal	waitcount	:integer range 0 to 255;
 signal	iATTRLEN	:integer range 0 to 31;
 signal	LINEADD		:std_logic_vector(15 downto 0);
 signal	LINESKIP	:std_logic;
@@ -209,8 +162,8 @@ signal	stuckcnt	:integer range 0 to STUCKMAX;
 constant RELQUIET	:integer	:=20;
 signal	relcnt		:integer range 0 to RELQUIET;
 
---V1S: each text row is requested one row before it is drawn and the bus is
---held for a fixed time per row. The settings are taken once per frame, at CAPLINE.
+--V1S: each text row is requested one row before it is drawn and is moved
+--byte by byte (BFW below). The settings are taken once per frame, at CAPLINE.
 --Rows processed in this frame: MAXLINES, or the rows of a 24kHz or 15kHz set with more
 --(a set of up to MAXLINES rows goes through the same steps as before)
 signal	LEND		:integer range MAXLINES to ROWCAP;
@@ -229,18 +182,17 @@ signal	capCHRL		:integer range CHRLMIN24 to CHRLMAX24;
 signal	REQ			:integer range 0 to ROWCAP;	-- rows requested so far in this frame
 signal	REQLINE		:integer range 0 to VWMAX+CHRLMAX24;	-- raster of the next request
 signal	VMODEs		:std_logic;
-signal	GVSTRs		:std_logic;
 signal	VT24s		:std_logic;
 signal	VT15s		:std_logic;
 --24kHz, 15kHz in V1S: like a real FH, the CPU is not stopped in the retrace.
 --One row after the last row (XREQ), row 0 of the next frame is read ahead with
---its hold, so a CPU write to row 0 after that shows a frame later, as on a FH.
+--the bus taken for its bytes, so a CPU write to row 0 after that shows a frame later, as on a FH.
 --After the retrace, row 0 is then skipped. With one row on the screen, or when
 --the read-ahead did not end before the retrace, or the screen settings changed,
---row 0 is read in the retrace without the hold, and XREQ takes the hold alone.
+--row 0 is read in the retrace in one go, and XREQ takes the bus for the bytes alone.
 signal	XREQ		:std_logic;	-- the request one row after the last row is due
-signal	HOLDONLY	:std_logic;	-- the bus is being taken for the hold only
-signal	NOHOLD		:std_logic;	-- this row is row 0: no hold after it
+signal	HOLDONLY	:std_logic;	-- the bytes are moved for their time only
+signal	NOHOLD		:std_logic;	-- this row is not moved byte by byte (row 0 in the retrace, or shown from the row buffers)
 signal	PFROW		:std_logic;	-- this row is the read-ahead of row 0
 signal	PFARM		:std_logic;	-- the read-ahead started in this frame (cleared by VRET)
 signal	PFOK		:std_logic;	-- the read-ahead ended before VRET
@@ -255,7 +207,6 @@ signal	pfATTRLEN	:std_logic_vector(4 downto 0);
 signal	pfHCHR		:integer range 2 to 80;
 signal	hTADR		:std_logic_vector(15 downto 0);	-- frame start values held at VRET
 signal	hTVRMODE,hTMODE	:std_logic;
-signal	HOLDTGT		:integer range 0 to 65535;
 --TSET, taken when TSr2 and TSr3 agree. Until then (a few clocks after reset, before
 --any CAPLINE), the 24kHz 25-line set.
 constant TSDEF	:std_logic_vector(18 downto 0)	:=conv_std_logic_vector(ROWSDEF24-1,6) & conv_std_logic_vector(CHRLDEF24-1,5) & conv_std_logic_vector(VRETDEF24-CHRLDEF24,8);
@@ -263,32 +214,25 @@ signal	TSr,TSr2,TSr3,TSok	:std_logic_vector(18 downto 0);
 signal	TLr,TLr2,TLr3,TLok	:std_logic_vector(6 downto 0);
 signal	lnclk		:integer range 0 to 8191;	-- rclk clocks of a line of the set in TSET
 signal	capLN		:integer range 0 to 8191;	-- that, taken with the set
-signal	capSTR		:std_logic;	-- GVSTR when the bus was taken for this row
-signal	holdcnt		:integer range 0 to 65535;
-signal	SHACT		:std_logic;	-- short holds are due for this row
-signal	SHHOLD		:std_logic;	-- this hold is a short hold
-signal	shn			:integer range 0 to 255;
-signal	shnext		:integer range 0 to 65535;
-signal	shbase		:integer range 0 to 65535;
-signal	shcnt		:integer range 0 to 65535;	-- steps since the row request
-signal	shage		:integer range 0 to 65535;	-- steps since the short hold request
-signal	lBUSREQ		:std_logic;
-signal	BUSREQi		:std_logic;	-- BUSREQn, read back for the short holds
-signal	SHDW		:integer range 0 to 65535;
-signal	shlfsr		:std_logic_vector(15 downto 0);
-signal	m1hist		:std_logic_vector(127 downto 0);
-signal	m1cnt		:integer range 0 to 128;
-signal	lCPUBUS		:std_logic;
-signal	m1adj		:integer range -8192 to 8191;
---CPU bus cycles by their T to the next one modulo 4 (none for 16 T or more):
---ODDG1 or ODDG3 for each in the 256 CPU T counted so far
-signal	bstcnt		:integer range 0 to 15;
-signal	rBUSST		:std_logic;	-- CPUBUSST a clk later (it holds for a CPU T)
-signal	lBUSST		:std_logic;	-- rBUSST at the CPU T before (T80 keeps T1 for two T in an IN or OUT)
-signal	clT			:integer range 0 to 255;
-signal	oddacc		:integer range 0 to 256*(ODDG1+ODDG3)/3;	-- (a cycle takes 3 T at least)
-signal	oddadj		:integer range -8192 to 8191;	-- steps for the last full 256, less ODDBASE
---Bytes a row and the hold shortening for them, a step or more behind SETH and ATTRLEN
+--V1S: the 8257 moves a row byte by byte (characters + 2 x attributes), 7 of its 4MHz clocks or more from one request
+--to the next, as measured on a MA2. The CPU stops for 6 T a byte at 4MHz, 10 or 11 T at 8MHz (to the 8257's clock),
+--and one bus cycle or more of it goes between two bytes. The bytes go to a row buffer (ST_BF) and the row is made
+--from there (BFD).
+constant BFST24		:integer	:=155;	-- steps before the first byte, which comes about 22 characters after the row request; 31kHz too
+constant BFST15		:integer	:=240;	-- the same in 15kHz timing
+signal	BFW			:std_logic;	-- this row is moved byte by byte
+signal	BFGO		:std_logic;	-- bytes are left
+signal	BFD			:std_logic;	-- the row is in the row buffer
+signal	BFGT,lBFGT	:std_logic;	-- turns over when the bus is there for a byte
+signal	BFDN		:std_logic;	-- turns over when that byte has been read
+signal	BRQ			:std_logic;	-- request for a byte, low
+signal	brst		:integer range 0 to 2;	-- 0 no byte, 1 requested, 2 being read
+signal	brt,brk		:integer range 0 to 15;	-- CPU T since the request, and since the CPU stopped
+signal	brg			:integer range 0 to 3;	-- CPU T since the bus went back: 3 T at 4MHz, 4 at 8MHz to the next request
+signal	brp			:std_logic;	-- 8MHz: the 8257's clock
+signal	BUSREQi		:std_logic;	-- request for a row read in one go (a row that is not BFW), low
+signal	rqc			:integer range 0 to 2;	-- CPU T since that request
+--Bytes a row, a step or more behind SETH and ATTRLEN
 --(they change only with a CRTC set)
 signal	SETHs		:std_logic_vector(6 downto 0);
 signal	ATTRLENs	:std_logic_vector(4 downto 0);
@@ -296,13 +240,6 @@ signal	SPCHRs		:std_logic;
 signal	HCHR		:integer range 2 to 80	:=80;		-- characters a row (CRTC)
 signal	ABASE		:std_logic_vector(15 downto 0);	-- the first attribute byte of a row
 signal	RBYTES		:integer range 0 to 255	:=120;	-- bytes a row
-signal	hadj4		:integer range -8192 to 8191	:=0;
-signal	hadj8		:integer range -8192 to 8191	:=0;
-signal	hadj		:integer range -8192 to 8191;	-- steps the hold of this row is shortened by
---a shift register in logic, not in block RAM
-attribute altera_attribute	:string;
-attribute altera_attribute of m1hist	:signal is "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF";
-signal	HOLDING		:std_logic;
 signal	SINCEBND	:integer range 0 to 3;
 signal	BLKADR		:integer range 0 to LINECHARS*2*ROWCAP;
 --A FH moves row k while row k-1 is shown and row 0 of the next frame while the last
@@ -394,7 +331,7 @@ signal	SBLK		:std_logic;	-- this row is such a row: no attributes, and in V1S no
 --the two rows before them in turn, not black (fhp13: 01h, 05h, 09h, 11h, 21h, 41h, 81h, 31h; black with
 --03h, 4Fh, FFh), drawn again with the attributes they end with (fhp14). The bytes of the rows moved are kept as a
 --FH keeps them: PBUF holds the two row buffers, PSL selects the one the row being read writes (the other keeps
---the row before it). Such a row (RPTR) is read from there, without the bus or a hold.
+--the row before it). Such a row (RPTR) is read from there, without the bus.
 signal	SRPT,RPTR	:std_logic;
 type PBUF_T is array(0 to 511) of std_logic_vector(7 downto 0);
 signal	PBUF		:PBUF_T;
@@ -506,12 +443,12 @@ signal	dulim		:integer range 0 to DUCLK;
 signal	lCMD		:std_logic;
 --TXTLINES, taken when TXLr2 and TXLr3 agree.
 signal	TXLr,TXLr2,TXLr3	:std_logic_vector(5 downto 0);
---VMODE, GVSTR and VT24, two steps late as before.
-signal	VMODEs1,GVSTRs1,VT24s1,VT15s1	:std_logic;
+--VMODE and VT24, two steps late as before.
+signal	VMODEs1,VT24s1,VT15s1	:std_logic;
 
 begin
 
-	RDDAT<=PBQ when RPTR='1' else MRAM_DAT when rTMODE='1' else TRAM_DAT;
+	RDDAT<=PBQ when RPTR='1' or BFD='1' else MRAM_DAT when rTMODE='1' else TRAM_DAT;
 	--the two row buffers (a block RAM: 2 x 256 bytes, for rows up to 80 + 2 x 32 = 144 bytes)
 	process(clk)begin
 		if(clk' event and clk='1')then
@@ -536,7 +473,62 @@ begin
 	LEND<=capROWS when capROWS>MAXLINES else MAXLINES;
 	BLANKEND<=LINECHARS*2*LEND-1;
 
-	BUSREQn<=BUSREQi;
+	BFW<='1' when capV1S='1' and rTMODE='1' and (NOHOLD='0' or HOLDONLY='1') else '0';
+	BUSREQn<='0' when BRQ='0' or (BUSREQi='0' and not (BFW='1' and STATE=ST_GETBUS)) else '1';
+	--The bus for the bytes, in CPU T (the CPU stops for 2 T more than brk counts)
+	process(clk,rstn)begin
+		if(rstn='0')then
+			BRQ<='1';
+			BFGT<='0';
+			brst<=0;
+			brt<=15;
+			brk<=0;
+			brg<=3;
+			brp<='0';
+			rqc<=0;
+		elsif(clk' event and clk='1')then
+			if(BUSREQi='1')then
+				rqc<=0;
+			elsif(CPUCE='1' and rqc<2)then
+				rqc<=rqc+1;
+			end if;
+			if(CPUCE='1')then
+				brp<=not brp;
+				if(brt<15)then
+					brt<=brt+1;
+				end if;
+				if(brg<3)then
+					brg<=brg+1;
+				end if;
+				if(BUSACKn='1')then
+					brk<=0;
+				elsif(brk<15)then
+					brk<=brk+1;
+				end if;
+				case brst is
+				when 0 =>
+					--(channel 2 off holds the request, in V1S only: after a mode change the row ends)
+					if(BFGO='1' and BFDN=BFGT and (DMAON='1' or V1S='0') and ((CPUMD='0' and brt>=6 and brg>=2) or (CPUMD='1' and brt>=13 and brg=3 and brp='1')))then
+						BRQ<='0';
+						brt<=0;
+						brst<=1;
+					end if;
+				when 1 =>
+					--(the request has been seen before the bus is taken: a CPU stopped already could go on)
+					if(BUSACKn='0' and brt>=1)then
+						BFGT<=not BFGT;
+						brst<=2;
+					end if;
+				when others =>
+					if(BFDN=BFGT and BUSACKn='0' and ((CPUMD='0' and brk>=3 and brt>=3) or (CPUMD='1' and brk>=7 and brt>=8 and brp='1')))then
+						BRQ<='1';
+						brg<=0;
+						brst<=0;
+					end if;
+				end case;
+			end if;
+		end if;
+	end process;
 	DMAREQ<=DMAT;
 	DMALEN<=DMAN;
 	FSA<=F0A when F0OK='1' else TADR_TOP;
@@ -556,76 +548,6 @@ begin
 	EVOK<='1' when DMWE/=lDMWE and TEXTENr='1' and DMCF='1' and conv_integer(DMRLR)>=conv_integer(LINEADD) and LFOL='1' and EVK<capROWS else '0';
 	SPOK<='1' when DMWE/=lDMWE and TEXTENr='1' and DMCF='1' and conv_integer(DMRLR)>=conv_integer(LINEADD) and LFOL='1'
 		and DMSPL/=lDMSPL and capV1S='0' and SMODE='0' and EVK>=1 and EVK<=capROWS else '0';
-	--M1 among the last 128 CPU bus cycles
-	process(clk,rstn)begin
-		if(rstn='0')then
-			m1hist<=(others=>'0');
-			m1cnt<=0;
-			lCPUBUS<='0';
-		elsif(clk' event and clk='1')then
-			lCPUBUS<=CPUBUS;
-			if(CPUBUS='1' and lCPUBUS='0')then
-				m1hist<=m1hist(126 downto 0) & not CPUM1n;
-				if(CPUM1n='0' and m1hist(127)='0')then
-					m1cnt<=m1cnt+1;
-				elsif(CPUM1n='1' and m1hist(127)='1')then
-					m1cnt<=m1cnt-1;
-				end if;
-			end if;
-		end if;
-	end process;
-	--CPU bus cycles by their T to the next one, in blocks of 256 CPU T
-	process(clk,rstn)
-	variable cl	:integer range 0 to 3;
-	variable a	:integer range 0 to 256*(ODDG1+ODDG3)/3;
-	begin
-		if(rstn='0')then
-			bstcnt<=15;
-			rBUSST<='0';
-			lBUSST<='0';
-			clT<=0;
-			oddacc<=0;
-			oddadj<=0;
-		elsif(clk' event and clk='1')then
-			rBUSST<=CPUBUSST;
-			if(CPUCE='1')then
-				cl:=0;
-				lBUSST<=rBUSST;
-				if(rBUSST='1' and lBUSST='0')then
-					if(bstcnt<15)then
-						cl:=(bstcnt+1) mod 4;
-					end if;
-					bstcnt<=0;
-				elsif(bstcnt<15)then
-					bstcnt<=bstcnt+1;
-				end if;
-				a:=oddacc;
-				if(cl=1)then a:=a+ODDG1; end if;
-				if(cl=3)then a:=a+ODDG3; end if;
-				if(clT=255)then
-					oddadj<=a/16-ODDBASE;
-					oddacc<=0;
-				else
-					oddacc<=a;
-				end if;
-				clT<=(clT+1) mod 256;
-			end if;
-		end if;
-	end process;
-	SHDW<=	SHDW31	when VT24s='0' else
-			SHDW15	when VT15s='1' else
-			SHDW24;
-	HOLDTGT<=	V1SHOLD4		when capCPUMD='0' and capSTR='0' and VT24s='0' else
-				V1SHOLD8		when capCPUMD='1' and capSTR='0' and VT24s='0' else
-				V1SHOLD4S		when capCPUMD='0' and VT24s='0' else
-				V1SHOLD8S		when VT24s='0' else
-				V1SHOLD4N		when capCPUMD='0' and capSTR='0' else
-				V1SHOLD8N		when capSTR='0' else
-				V1SHOLD4S15		when capCPUMD='0' and VT15s='1' else
-				V1SHOLD8S15		when VT15s='1' else
-				V1SHOLD4S24		when capCPUMD='0' else
-				V1SHOLD8S24;
-
 	process(clk)
 	variable lnv	:std_logic_vector(20 downto 0);
 	begin
@@ -633,8 +555,6 @@ begin
 			if(ce='1')then
 				VMODEs1<=VMODE;
 				VMODEs<=VMODEs1;
-				GVSTRs1<=GVSTR;
-				GVSTRs<=GVSTRs1;
 				VT24s1<=VT24;
 				VT24s<=VT24s1;
 				VT15s1<=VT15;
@@ -652,8 +572,6 @@ begin
 				else
 					RBYTES<=HCHR+2*(conv_integer(ATTRLENs)+1);
 				end if;
-				hadj4<=((120-RBYTES)*V1SBYTE4)/16;
-				hadj8<=((120-RBYTES)*V1SBYTE8)/16;
 				--a line is TLINE characters of LINECLK/HUWIDTH clocks (8 bits of fraction, rounded)
 				if(TLok="0000000")then
 					if(VT15s='1')then
@@ -702,6 +620,10 @@ begin
 			rTMODE<='0';
 			-- rCOLOR<='0';
 			BUSREQi<='1';
+			BFGO<='0';
+			BFD<='0';
+			lBFGT<='0';
+			BFDN<='0';
 			MRAM_RDn<='1';
 			BUS_USE<='0';
 			TVRAM_ADR<=(others=>'0');
@@ -742,25 +664,11 @@ begin
 			capV1S<='0';
 			capTEXTEN<='0';
 			capCPUMD<='0';
-			capSTR<='0';
 			capROWS<=MAXLINES;
 			capCHRL<=16;
 			capLN<=LINECLK24;
 			REQ<=0;
 			REQLINE<=0;
-			holdcnt<=0;
-			HOLDING<='0';
-			SHACT<='0';
-			SHHOLD<='0';
-			shn<=0;
-			shnext<=0;
-			shbase<=0;
-			shcnt<=0;
-			shage<=0;
-			lBUSREQ<='1';
-			shlfsr<=x"ACE1";
-			m1adj<=0;
-			hadj<=0;
 			BLKADR<=0;
 			SINCEBND<=3;
 			XREQ<='0';
@@ -909,8 +817,6 @@ begin
 							stuckcnt<=0;
 							STATE<=ST_RELBUS;
 							HOLDONLY<='0';
-							SHHOLD<='0';
-							SHACT<='0';
 							PFROW<='0';
 							if(capV1S='1' and HOLDONLY='0')then
 								--V1S: drop the row, but step to the next one as ST_SETATR2 does.
@@ -1046,7 +952,6 @@ begin
 							elsif(CAPD='1' and capTEXTEN='1' and LINECNT<REQ and (DMAONr='1' or DMA0='0' or V1SN='0'))then
 								--Start of a row: as on HRET below. While channel 2 is off the 8257
 								--holds the request: the row waits (a row it does not move does not).
-								SHACT<='0';
 								CHARCNT<=0;
 								ATRCNT<=0;
 								LINECNT<=LINECNT+1;
@@ -1080,7 +985,7 @@ begin
 									NOHOLD<='0';
 								end if;
 								if(STPR='1' and SRPT='1')then
-									--(a row after the stop shown from the row buffers: no bus, no hold)
+									--(a row after the stop shown from the row buffers: no bus)
 									NOHOLD<='1';
 								end if;
 								if(rTMODE='1' and DMA0='0' and V1SN='1')then
@@ -1105,7 +1010,6 @@ begin
 								--24kHz, 15kHz: read row 0 of the next frame ahead, as a frame start and
 								--a row start.
 								XREQ<='0';
-								SHACT<='0';
 								BLKR<='0';
 								SBLK<='0';
 								if(EVOK='1' and EVK=0 and F0OK='1' and DMXF='1')then
@@ -1173,25 +1077,11 @@ begin
 								STATE<=ST_GETBUS;
 								BUSREQi<='0';
 							elsif(CAPD='1' and capTEXTEN='1' and XREQ='1' and rTMODE='1' and (DMAONr='1' or V1SN='0'))then
-								--24kHz, 15kHz with one row: the hold-only request.
+								--24kHz, 15kHz with one row: the request for the bytes alone.
 								XREQ<='0';
-								SHACT<='0';
 								HOLDONLY<='1';
 								STATE<=ST_GETBUS;
 								BUSREQi<='0';
-							elsif(SHACT='1' and rTMODE='1' and shcnt>=shnext)then
-								--8MHz: the next short hold of this row
-								if(shn>=SHNUM)then
-									SHACT<='0';
-								else
-									shn<=shn+1;
-									shbase<=shbase+SHPERIOD;
-									shnext<=shbase+SHPERIOD+conv_integer(shlfsr(SHJITBITS-1 downto 0));
-									HOLDONLY<='1';
-									SHHOLD<='1';
-									STATE<=ST_GETBUS;
-									BUSREQi<='0';
-								end if;
 							elsif(CAPD='1' and BLANKD='0')then
 								--24kHz, 15kHz: a due row request goes first (few rows and a short retrace
 								--can leave no time to clear first), then the clearing continues
@@ -1385,46 +1275,98 @@ begin
 							end if;
 						end if;
 					when ST_GETBUS =>
-						if(BUSACKnr='0')then
-							if(HOLDONLY='1')then
-								STATE<=ST_HOLD;
-								HOLDONLY<='0';
+						if(BFW='1')then
+							BUSREQi<='1';
+							AOFF<=(others=>'0');
+							BFD<='0';
+							if(VT15s='1')then
+								waitcount<=BFST15;
 							else
-								STATE<=ST_RDTXT;
+								waitcount<=BFST24;
 							end if;
+							STATE<=ST_BF;
+						elsif(BUSACKnr='0' and BUSACKn='0' and rqc=2)then
+							--(not before the CPU has seen the request: it may be stopped for the window of GVRAM and go on)
+							STATE<=ST_RDTXT;
 							BUS_USE<='1';
-							HOLDING<='1';
-							capSTR<=GVSTRs;
-							if(GVSTRs='0' and capCPUMD='1')then
-								--rounds toward zero
-								m1adj<=((m1cnt-M1BASE)*M1GAIN)/16+oddadj;
-							else
-								m1adj<=0;
+						end if;
+					when ST_BF =>
+						--a byte of the row, when the bus is there for it
+						BFGO<='1';
+						if(BFGT/=lBFGT)then
+							lBFGT<=BFGT;
+							BUS_USE<='1';
+							MRAM_RDn<='0';
+							RDADR<=RDA;
+							waitcount<=3;
+							STATE<=ST_BF1;
+						elsif(BNDPEND='1' or TXEu='0')then
+							--a new frame, or no more rows, while the 8257 holds the rest of the row
+							BFGO<='0';
+							STATE<=ST_BFA;
+						end if;
+					when ST_BFA =>
+						--drop the row once no byte is under way (one on its way is not read), and step to the next one
+						if(BFGT/=lBFGT)then
+							lBFGT<=BFGT;
+							BFDN<=BFGT;
+						elsif(brst=0)then
+							if(HOLDONLY='0')then
+								if(SMODE='1' and LINESKIP='0')then
+									LINESKIP<='1';
+								else
+									STXTADR<=nxs(STXTADR,LINEADD,RREM,RLA,FOLL and RDAT1,SPLON and FOLL,SPLMa,SPLAa);
+									SPLON<='0';
+									RREM<=nxr(LINEADD,RREM,RLR,FOLL and RDAT1);
+									LINESKIP<='0';
+								end if;
+								CDSTADR<=SDSTADR+x"0a0";
+								SDSTADR<=SDSTADR+x"0a0";
 							end if;
-							if(GVSTRs='1')then
-								hadj<=0;
-							elsif(capCPUMD='0')then
-								hadj<=hadj4;
+							HOLDONLY<='0';
+							PFROW<='0';
+							STATE<=ST_IDLE;
+						end if;
+					when ST_BF1 =>
+						if(MRAM_WAITr='0')then
+							MRAM_RDn<='1';
+							BUS_USE<='0';
+							PBWE<=not (HOLDONLY or BLKR or LINESKIP);
+							PBWA<=PSL & AOFF(7 downto 0);
+							PBWD<=RDDAT;
+							BFDN<=lBFGT;
+							AOFF<=AOFF+1;
+							if(conv_integer(AOFF(7 downto 0))+1>=RBYTES)then
+								BFGO<='0';
+								STATE<=ST_BFE;
 							else
-								hadj<=hadj8;
+								STATE<=ST_BF;
 							end if;
+						end if;
+					when ST_BFE =>
+						if(HOLDONLY='1')then
+							HOLDONLY<='0';
+							STATE<=ST_IDLE;
+						else
+							BFD<='1';
+							STATE<=ST_RDTXT;
 						end if;
 					when ST_RDTXT =>
 						--(no read for a column past the CRTC characters: it is shown blank)
-						if(CHARCNT<HCHR)then
+						if(CHARCNT<HCHR and BFD='0')then
 							MRAM_RDn<='0';
 						end if;
 						PBRA<=PSL & '0' & conv_std_logic_vector(CHARCNT,7);
 						RDADR<=RDA;
 						STATE<=ST_RDTXT1;
-						if(rTMODE='1' and CHARCNT<HCHR)then
+						if(rTMODE='1' and CHARCNT<HCHR and BFD='0')then
 							--One cycle more, to pay back the cycle spent registering MRAM_WAIT.
 							waitcount<=3;
 						end if;
 					when ST_RDTXT1 =>
-						if(rTMODE='0' or MRAM_WAITr='0' or SBLK='1' or RPTR='1' or CHARCNT>=HCHR)then
+						if(rTMODE='0' or MRAM_WAITr='0' or SBLK='1' or RPTR='1' or BFD='1' or CHARCNT>=HCHR)then
 							MRAM_RDn<='1';
-							PBWE<=not (RPTR or BLKR or LINESKIP);
+							PBWE<=not (RPTR or BFD or BLKR or LINESKIP);
 							PBWA<=PSL & '0' & conv_std_logic_vector(CHARCNT,7);
 							PBWD<=RDDAT;
 							TVRAM_ADR<=CDSTADR;
@@ -1463,17 +1405,17 @@ begin
 						FIXVAL<='0' & x"80";
 						STATE<=ST_SETATR;
 					when ST_RDATR =>
-						MRAM_RDn<='0';
+						MRAM_RDn<=BFD;
 						PBRA<=PSL & AOFF(7 downto 0);
 						RDADR<=RDA;
 						STATE<=ST_RDATR1;
-						if(rTMODE='1')then
+						if(rTMODE='1' and BFD='0')then
 							--One cycle more, to pay back the cycle spent registering MRAM_WAIT.
 							waitcount<=3;
 						end if;
 					when ST_RDATR1 =>
-						if(rTMODE='0' or MRAM_WAITr='0' or RPTR='1')then
-							PBWE<=not (RPTR or BLKR or LINESKIP);
+						if(rTMODE='0' or MRAM_WAITr='0' or RPTR='1' or BFD='1')then
+							PBWE<=not (RPTR or BFD or BLKR or LINESKIP);
 							PBWA<=PSL & AOFF(7 downto 0);
 							PBWD<=RDDAT;
 							case(RDDAT(6 downto 4))is
@@ -1512,15 +1454,15 @@ begin
 					when ST_RDATR2 =>
 						PBRA<=PSL & AOFF(7 downto 0);
 						RDADR<=RDA;
-						MRAM_RDn<='0';
+						MRAM_RDn<=BFD;
 						STATE<=ST_RDATR3;
-						if(rTMODE='1')then
+						if(rTMODE='1' and BFD='0')then
 							--One cycle more, to pay back the cycle spent registering MRAM_WAIT.
 							waitcount<=3;
 						end if;
 					when ST_RDATR3 =>
-						if(rTMODE='0' or MRAM_WAITr='0' or RPTR='1')then
-							PBWE<=not (RPTR or BLKR or LINESKIP);
+						if(rTMODE='0' or MRAM_WAITr='0' or RPTR='1' or BFD='1')then
+							PBWE<=not (RPTR or BFD or BLKR or LINESKIP);
 							PBWA<=PSL & AOFF(7 downto 0);
 							PBWD<=RDDAT;
 							if(COLOR='0' or ATTRCOLOR='0')then
@@ -1557,15 +1499,16 @@ begin
 						if(PKM='1')then
 							PKA<=RDA(11 downto 0);
 						else
-							MRAM_RDn<='0';
+							MRAM_RDn<=BFD;
 							RDADR<=RDA;
 						end if;
+						PBRA<=PSL & AOFF(7 downto 0);
 						STATE<=ST_STPCK1;
-						if(rTMODE='1')then
+						if(rTMODE='1' and BFD='0')then
 							waitcount<=3;
 						end if;
 					when ST_STPCK1 =>
-						if(rTMODE='0' or MRAM_WAITr='0')then
+						if(rTMODE='0' or MRAM_WAITr='0' or BFD='1')then
 							MRAM_RDn<='1';
 							if(PKP='1')then
 								--row 0 of the next frame: its column, then its value
@@ -1670,32 +1613,15 @@ begin
 									PFOK<=PFARM;
 								end if;
 							end if;
-							if(capV1S='1' and rTMODE='1' and NOHOLD='0' and SBLK='0')then
-								STATE<=ST_HOLD;
+							if(rTMODE='1' and BUSREQi='1')then
+								--the bus went back after the last byte, or was not taken
+								BFD<='0';
+								SBLK<='0';
+								RPTR<='0';
+								STATE<=ST_IDLE;
 							else
 								STATE<=ST_RELBUS;
 							end if;
-						end if;
-					when ST_HOLD =>
-						--V1S: keep the bus for the hold length, shorter for a row taken
-						--while the CPU is slowed down.
-						if(SHHOLD='1')then
-							if(shage>=SHDW-2)then
-								SHHOLD<='0';
-								STATE<=ST_RELBUS;
-							end if;
-						elsif(capSTR='1' and SHNUM>0 and capCPUMD='1')then
-							--8MHz: the rest of the row is in short holds, none for a row
-							--held past the start of the retrace
-							if(BNDPEND='0')then
-								SHACT<='1';
-							end if;
-							shn<=0;
-							shbase<=SHPERIOD;
-							shnext<=SHPERIOD+conv_integer(shlfsr(SHJITBITS-1 downto 0));
-							STATE<=ST_RELBUS;
-						elsif(holdcnt>=HOLDTGT-2+m1adj-hadj)then
-							STATE<=ST_RELBUS;
 						end if;
 					when ST_BLANK =>
 						TVRAM_ADR<=conv_std_logic_vector(BLKADR,TVAW);
@@ -1756,7 +1682,6 @@ begin
 						RPTR<='0';
 						BUSREQi<='1';
 						BUS_USE<='0';
-						HOLDING<='0';
 						relcnt<=0;
 						if(rTMODE='1')then
 							STATE<=ST_WAITREL;
@@ -1798,27 +1723,6 @@ begin
 				end if;
 				pVRET<=VRETr;
 				pHRET<=HRETr;
-				lBUSREQ<=BUSREQi;
-				shlfsr<=shlfsr(14 downto 0) & (shlfsr(15) xor shlfsr(13) xor shlfsr(12) xor shlfsr(10));
-				if(lBUSREQ='1' and BUSREQi='0' and SHHOLD='0')then
-					shcnt<=0;
-				elsif(shcnt<65535)then
-					shcnt<=shcnt+1;
-				end if;
-				if(SHHOLD='1')then
-					if(shage<65535)then
-						shage<=shage+1;
-					end if;
-				else
-					shage<=0;
-				end if;
-				if(HOLDING='1')then
-					if(holdcnt<65535)then
-						holdcnt<=holdcnt+1;
-					end if;
-				else
-					holdcnt<=0;
-				end if;
 				--31kHz keeps 25 rows: a 24kHz or 15kHz set taken before a switch to 31kHz
 				if(VT24s='0' and capROWS>MAXLINES)then
 					capROWS<=MAXLINES;
@@ -1829,7 +1733,6 @@ begin
 					XREQ<='0';
 					PFARM<='0';
 					BNDPEND<='1';
-					SHACT<='0';
 					CAPD<='0';
 					BLANKD<='0';
 					BLANKR<='0';
@@ -1883,7 +1786,7 @@ begin
 							REQ<=REQ+1;
 							REQLINE<=REQLINE+capCHRL;
 						elsif(CAPD='1' and RASTER+1=REQLINE and VT24s='1' and capV1S='1')then
-							--One row after the last row: the hold-only request.
+							--One row after the last row: the read-ahead of row 0, or the bytes alone (HOLDONLY).
 							XREQ<='1';
 							REQLINE<=REQLINE+capCHRL;
 						end if;

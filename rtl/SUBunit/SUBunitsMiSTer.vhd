@@ -113,11 +113,7 @@ component T80a_ce
         D           : inout std_logic_vector(7 downto 0);
         DOUT        : out std_logic_vector(7 downto 0);
         CE_R        : in std_logic;
-        CE_F        : in std_logic;
-        M1T5        : out std_logic;
-        M1T6        : out std_logic;
-        MRD         : out std_logic;
-        MCYC        : out std_logic_vector(2 downto 0)
+        CE_F        : in std_logic
     );
 end component;
 
@@ -792,11 +788,7 @@ begin
         D           =>CPUDAT,
         DOUT        =>CPUDAT_W,
         CE_R        =>CE_R,
-        CE_F        =>CE_F,
-        M1T5        =>open,
-        M1T6        =>open,
-        MRD         =>open,
-        MCYC        =>open
+        CE_F        =>CE_F
 	);
 
 	-- A FH's sub CPU takes one wait state in every opcode fetch. An MA's does not,
