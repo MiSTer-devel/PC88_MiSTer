@@ -104,8 +104,8 @@ package VIDEO_TIMING_pkg is
 	-- fewest characters a line (a FH measured 24 characters shown in lines of 50 and 56)
 	constant HUMIN24	:integer	:=48;
 
-	--counter ranges for all timings
-	constant HUWMAX	:integer	:=HUWIDTH15;
+	--counter ranges for all timings (a line is 80 characters and the longest retrace, 33, at most)
+	constant HUWMAX	:integer	:=HUVIS+33;
 	constant DOTDENMAX	:integer	:=DOTDEN24;
 	constant VWMAX	:integer	:=FRMMAX24;
 	--rows kept by TRAMCONV and textscr2, and the bits of their address
