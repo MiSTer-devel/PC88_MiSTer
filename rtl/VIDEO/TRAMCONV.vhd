@@ -14,7 +14,7 @@ generic(
 	DUCLK		:integer	:=30357;
 	--24kHz, 15kHz: a set whose row (of lines of H+Z+4 characters) lasts less than its bytes
 	--(characters + 2 + 2 * ATTRLEN, the characters without attributes) times these clocks is a DMA underrun from
-	--the frame it is taken (the defaults are from a real PC-8801FH, see VIDEO_TIMING_pkg)
+	--the frame it is taken (where the defaults come from: VIDEO_TIMING_pkg)
 	TBYTES4		:integer	:=TBYTES4D;
 	TBYTES8		:integer	:=TBYTES8D;
 	TBYTEH4		:integer	:=TBYTEH4D;

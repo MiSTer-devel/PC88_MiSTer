@@ -3405,7 +3405,7 @@ port map(
 	M1_HOLD<=not M1_WAITn;
 	MEMW	:MEMWAIT port map(MEMSEL,WAIT_other,M1_HOLD,MEMEN,MEM_WAITn,rclk,cpuce_f,CPU_rstnr);
 	-- Wait states on graphic VRAM reads and writes in V1S and N with direct
-	-- access, as measured on a real FH. GVWAIT above covers the ALU.
+	-- access, as measured on a real FH and a MA2. GVWAIT above covers the ALU.
 	GVSEN<='1' when cV1S='1' and GVAM='0' and GHSMv='0' else '0';
 	GVSW	:GVSWAIT port map(GVSEL,GV_other,CPUMD,GVSTR,GVSEN,GVS_WAITn,rclk,cpuce_f,CPU_rstnr,T24);
 	
