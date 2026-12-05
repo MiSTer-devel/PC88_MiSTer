@@ -807,7 +807,7 @@ begin
 						CPUJOB		<=JOB_NOP;
 					-- A waiting sub CPU access takes window 2 even when window 1 was idle.
 					-- Window 1 is idle more often now that main CPU reads can use window 2.
-					elsif((STATE=ST_REFRSH and (SUBJOB=JOB_NOP or REFCNT=0)) or STATE=ST_INITREF or STATE=ST_INITPALL or STATE=ST_SUBREAD or STATE=ST_SUBWRITE)then	-- refresh
+					elsif((STATE=ST_REFRSH and (SUBJOB=JOB_NOP or REFCNT=0)) or (STATE=ST_FDEWRITE and REFCNT=0) or STATE=ST_INITREF or STATE=ST_INITPALL or STATE=ST_SUBREAD or STATE=ST_SUBWRITE)then	-- refresh
 --					if(((STATE=ST_VREAD or STATE=ST_READ or STATE=ST_WRITE)) or STATE=ST_REFRSH or STATE=ST_INITREF or STATE=ST_INITPALL)then	-- refresh
 						MEMCKE		<='1';	--Auto refresh
 						MEMCS_N		<='0';
