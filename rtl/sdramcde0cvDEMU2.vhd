@@ -218,6 +218,7 @@ signal	SUBCSFT		:std_logic_vector(18 downto 0);
 signal	nextsubc	:std_logic_vector(18 downto 0);
 signal	nextcpuc	:std_logic_vector(18 downto 0);
 begin
+	assert INITR_TIMES<=REFINT-1 report "REFCNT is too narrow for the init refreshes" severity failure;
 	
 	monout<="00000001" when STATE=ST_REFRSH else
 			"00000010" when STATE=ST_READ or STATE=ST_READ2 else
@@ -784,8 +785,7 @@ begin
 						MEMADR(12 downto 11)	<="11";
 						MEMDAT		<=ALUWD1 & ALUWD0;
 						MEMDATOE	<='1';
-					-- When REFCNT has run out, window 2 refreshes wherever window 1 lets it:
-					-- main and sub CPU accesses wait a round.
+					-- When REFCNT has run out, window 2 refreshes: a main CPU read waits a round.
 					elsif(STATE=ST_REFRSH and SUBJOB=JOB_NOP and CPUJOB=JOB_RD and REFCNT/=0 and (CPUADRb(AWIDTH-1 downto 15)/=ADDR_GVRAM(AWIDTH-1 downto 15) or CPURDV2b='1'))then
 						-- Window 1 was idle: serve a main CPU read that arrived after the slot 18 arbitration.
 						if(CPUADRb(AWIDTH-1 downto 15)=ADDR_GVRAM(AWIDTH-1 downto 15))then
@@ -807,8 +807,7 @@ begin
 						CPUJOB		<=JOB_NOP;
 					-- A waiting sub CPU access takes window 2 even when window 1 was idle.
 					-- Window 1 is idle more often now that main CPU reads can use window 2.
-					elsif((STATE=ST_REFRSH and (SUBJOB=JOB_NOP or REFCNT=0)) or STATE=ST_INITREF or STATE=ST_INITPALL or STATE=ST_SUBREAD or STATE=ST_SUBWRITE
-						or (REFCNT=0 and (STATE=ST_WRITE or STATE=ST_READ or STATE=ST_FDEREAD or STATE=ST_FDEWRITE or STATE=ST_FECREAD or STATE=ST_FECWRITE or STATE=ST_SNDREAD or STATE=ST_SNDWRITE)))then	-- refresh
+					elsif((STATE=ST_REFRSH and (SUBJOB=JOB_NOP or REFCNT=0)) or STATE=ST_INITREF or STATE=ST_INITPALL or STATE=ST_SUBREAD or STATE=ST_SUBWRITE)then	-- refresh
 --					if(((STATE=ST_VREAD or STATE=ST_READ or STATE=ST_WRITE)) or STATE=ST_REFRSH or STATE=ST_INITREF or STATE=ST_INITPALL)then	-- refresh
 						MEMCKE		<='1';	--Auto refresh
 						MEMCS_N		<='0';
@@ -1289,7 +1288,13 @@ begin
 						end if;
 					else
 						if(REFCNT=0)then
-							STATE<=ST_REFRSH;
+							-- A write waits a round at most (below): it takes window 1, and window 2 refreshes.
+							if(FDEJOB=JOB_WR)then
+								STATE<=ST_FDEWRITE;
+								FDEWDEF<='0';
+							else
+								STATE<=ST_REFRSH;
+							end if;
 						else
 							REFCNT<=REFCNT-1;
 							-- The FD emulator reads ahead as the disk turns, motor on or off,
