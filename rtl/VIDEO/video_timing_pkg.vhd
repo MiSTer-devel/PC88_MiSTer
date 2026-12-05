@@ -57,12 +57,13 @@ package VIDEO_TIMING_pkg is
 	constant FRMMAX15	:integer	:=665;
 	constant DISPMIN	:integer	:=8;
 	--24kHz, 15kHz: rclk per byte of a row below which a set is a DMA underrun (TRAMCONV's
-	--defaults; a real PC-8801FH, the middle of its bounds: V1S 4MHz 2.61 to 2.68us, 8MHz
-	--1.87 to 2.01us, V1H and V2 4MHz 2.35 to 2.46us, 8MHz 2.10 to 2.24us)
-	constant TBYTES4D	:integer	:=201;
-	constant TBYTES8D	:integer	:=147;
-	constant TBYTEH4D	:integer	:=182;
-	constant TBYTEH8D	:integer	:=165;
+	--defaults). Of the values inside the bounds of a real PC-8801FH (V1S 4MHz 2.61 to 2.69us,
+	--8MHz 1.86 to 2.01us, V1H and V2 4MHz 2.35 to 2.46us, 8MHz 2.10 to 2.24us), the ones that
+	--agree with a PC-8801MA2 on the most sets (I=F3h as the ROM leaves it, the CPU reads 40h)
+	constant TBYTES4D	:integer	:=203;
+	constant TBYTES8D	:integer	:=148;
+	constant TBYTEH4D	:integer	:=179;
+	constant TBYTEH8D	:integer	:=160;
 	--the retrace floor stays 40 lines, as before the sync position was moved
 	constant VRETMIN24	:integer	:=40;
 	--used until a parameter set is written: the ROM's 25-line set
@@ -103,8 +104,8 @@ package VIDEO_TIMING_pkg is
 	-- fewest characters a line (a FH measured 24 characters shown in lines of 50 and 56)
 	constant HUMIN24	:integer	:=48;
 
-	--counter ranges for all timings
-	constant HUWMAX	:integer	:=HUWIDTH15;
+	--counter ranges for all timings (a line is 80 characters and the longest retrace, 33, at most)
+	constant HUWMAX	:integer	:=HUVIS+33;
 	constant DOTDENMAX	:integer	:=DOTDEN24;
 	constant VWMAX	:integer	:=FRMMAX24;
 	--rows kept by TRAMCONV and textscr2, and the bits of their address
