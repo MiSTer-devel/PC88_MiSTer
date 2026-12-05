@@ -179,6 +179,7 @@ signal	lVIDRD	:std_logic_vector(1 downto 0);
 --taken, ACK not yet given.
 signal	FDEACKb,FECACKb,SNDACKb	:std_logic;
 signal	FDEBSY,FECBSY,SNDBSY	:std_logic;
+signal	FDEWDEF	:std_logic;	--an FD emulator write passed over a round, as a main CPU access waited
 signal	FDEADRb	:std_logic_vector(AWIDTH-1 downto 0);
 signal	FDEWDATb	:std_logic_vector(15 downto 0);
 signal	FECADRb	:std_logic_vector(AWIDTH-1 downto 0);
@@ -273,6 +274,7 @@ begin
 			SUBJOB		<=JOB_NOP;
 			VIDJOB		<=JOB_NOP;
 			FDEJOB		<=JOB_NOP;
+			FDEWDEF		<='0';
 			FECJOB		<=JOB_NOP;
 			SNDJOB		<=JOB_NOP;
 			CPUADRb		<=(others=>'0');
@@ -1291,10 +1293,17 @@ begin
 							-- The FD emulator reads ahead as the disk turns, motor on or off,
 							-- with no client waiting for it: a waiting main CPU access goes first,
 							-- or a disk in a drive slows the CPU by up to 0.25%.
+							-- A write passes over one round when a main CPU access waits, never more
+							-- (that round goes by the order below): the FD emulator loses a byte that
+							-- comes before the last one is written.
+							if(FDEJOB=JOB_WR and CPUJOB/=JOB_NOP)then
+								FDEWDEF<='1';
+							end if;
 							if(FDEJOB=JOB_RD and CPUJOB=JOB_NOP)then
 								STATE<=ST_FDEREAD;
-							elsif(FDEJOB=JOB_WR)then
+							elsif(FDEJOB=JOB_WR and (CPUJOB=JOB_NOP or FDEWDEF='1'))then
 								STATE<=ST_FDEWRITE;
+								FDEWDEF<='0';
 							-- A waiting main CPU access goes before the FDC-EC: an image sync to SD
 							-- reads and writes the image through it back to back, which would
 							-- slow the CPU by about 3.5%.
