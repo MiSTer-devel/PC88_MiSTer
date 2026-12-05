@@ -121,7 +121,7 @@ signal	FIXVAL		:std_logic_vector(8 downto 0);
 signal	NXTATR	:std_logic_vector(7 downto 0);
 signal	CHARCNT	:integer range 0 to LINECHARS-1;
 signal	LINECNT	:integer range 0 to ROWCAP;
-type STATE_T is(ST_IDLE,ST_GETBUS,ST_RDTXT,ST_RDTXT1,ST_WRTXT,ST_RDATR,ST_RDATR1,ST_RDATR2,ST_RDATR3,ST_SETATR,ST_SETATR1,ST_SETATR2,ST_RELBUS,ST_WAITREL,ST_SKIPATR,ST_NOATTR,ST_BLANK,ST_BLANK1,ST_BLANK2,ST_NBR,ST_NBR1,ST_NBR2,ST_NBR3,ST_STPCK,ST_STPCK1,ST_BF,ST_BF1,ST_BFE,ST_BFA);
+type STATE_T is(ST_IDLE,ST_GETBUS,ST_RDTXT,ST_RDTXT1,ST_WRTXT,ST_RDATR,ST_RDATR1,ST_RDATR2,ST_RDATR3,ST_SETATR,ST_SETATR1,ST_SETATR2,ST_RELBUS,ST_WAITREL,ST_SKIPATR,ST_NOATTR,ST_BLANK,ST_BLANK1,ST_BLANK2,ST_NBR,ST_NBR1,ST_NBR2,ST_NBR3,ST_STPCK,ST_STPCK1,ST_BF,ST_BF1,ST_BFE,ST_BFA,ST_PR,ST_PR1);
 signal	STATE	:STATE_T;
 --signal	STATE	:integer range 0 to 12;
 --	constant ST_IDLE	:integer	:=0;
@@ -184,18 +184,17 @@ signal	REQLINE		:integer range 0 to VWMAX+CHRLMAX24;	-- raster of the next reque
 signal	VMODEs		:std_logic;
 signal	VT24s		:std_logic;
 signal	VT15s		:std_logic;
---24kHz, 15kHz in V1S: like a real FH, the CPU is not stopped in the retrace.
+--24kHz, 15kHz in V1S: like a real FH, the CPU is not stopped in the retrace (but for the end of a late read-ahead).
 --One row after the last row (XREQ), row 0 of the next frame is read ahead with
 --the bus taken for its bytes, so a CPU write to row 0 after that shows a frame later, as on a FH.
 --After the retrace, row 0 is then skipped. With one row on the screen, or when
---the read-ahead did not end before the retrace, or the screen settings changed,
+--the read-ahead did not end before CAPLINE in the retrace, or the screen settings changed,
 --row 0 is read in the retrace in one go, and XREQ takes the bus for the bytes alone.
 signal	XREQ		:std_logic;	-- the request one row after the last row is due
 signal	HOLDONLY	:std_logic;	-- the bytes are moved for their time only
 signal	NOHOLD		:std_logic;	-- this row is not moved byte by byte (row 0 in the retrace, or shown from the row buffers)
 signal	PFROW		:std_logic;	-- this row is the read-ahead of row 0
-signal	PFARM		:std_logic;	-- the read-ahead started in this frame (cleared by VRET)
-signal	PFOK		:std_logic;	-- the read-ahead ended before VRET
+signal	PFOK		:std_logic;	-- the read-ahead ended before CAPLINE
 signal	PFHOLD		:std_logic;	-- the frame start was held back: row 0 can be skipped
 signal	PFRST		:std_logic;	-- the held-back frame start must be done after all
 signal	PFDIRTY		:std_logic;	-- a format setting changed during the read-ahead
@@ -225,6 +224,17 @@ signal	BFGO		:std_logic;	-- bytes are left
 signal	BFD			:std_logic;	-- the row is in the row buffer
 signal	BFGT,lBFGT	:std_logic;	-- turns over when the bus is there for a byte
 signal	BFDN		:std_logic;	-- turns over when that byte has been read
+--When the bytes nearly fill the time of a row, the next row is due while this one is still made from its row
+--buffer: its first bytes then go to the other one meanwhile (ST_PR), and the row goes on from there (ST_BF)
+signal	PRX			:std_logic;	-- the next row is being moved
+signal	PRN,PRZ,PRX0	:std_logic;	-- the next row can be moved: a row of this frame, row 0 of the next frame (PRX0: what both need)
+signal	PRC			:integer range 0 to 31;	-- its bytes so far
+signal	PRF			:std_logic;	-- FOLL at the first one
+type PRST_T is(PR_TXT,PR_ATR,PR_SET);
+signal	PRS			:PRST_T;	-- where to go on after a byte
+signal	PRL			:std_logic;	-- the last row request came while a row was moved or made
+signal	prw			:integer range 0 to 255;	-- steps from a row request to its first byte
+signal	PRLP,PRNO	:std_logic;	-- the last attribute pair of the row stops the rows after it
 signal	BRQ			:std_logic;	-- request for a byte, low
 signal	brst		:integer range 0 to 2;	-- 0 no byte, 1 requested, 2 being read
 signal	brt,brk		:integer range 0 to 15;	-- CPU T since the request, and since the CPU stopped
@@ -448,7 +458,7 @@ signal	VMODEs1,VT24s1,VT15s1	:std_logic;
 
 begin
 
-	RDDAT<=PBQ when RPTR='1' or BFD='1' else MRAM_DAT when rTMODE='1' else TRAM_DAT;
+	RDDAT<=PBQ when RPTR='1' or (BFD='1' and STATE/=ST_PR1) else MRAM_DAT when rTMODE='1' else TRAM_DAT;
 	--the two row buffers (a block RAM: 2 x 256 bytes, for rows up to 80 + 2 x 32 = 144 bytes)
 	process(clk)begin
 		if(clk' event and clk='1')then
@@ -537,8 +547,15 @@ begin
 	LFOL<='1' when SPCHR='0' else '0';
 	--(PKM: the peek at row 0 of the next frame reads through the follow path, without the split)
 	FOLL<=(FOL or PKM) when LFOL='1' else '0';
-	--The byte read now: text bytes in ST_RDTXT, attribute bytes in ST_RDATR and ST_RDATR2
-	RDOFS<=conv_std_logic_vector(CHARCNT,16) when STATE=ST_RDTXT else AOFF;
+	--The byte read now: text bytes in ST_RDTXT, attribute bytes in ST_RDATR and ST_RDATR2, of the next row in ST_PR
+	RDOFS<=	conv_std_logic_vector(CHARCNT,16) when STATE=ST_RDTXT else
+			LINEADD+conv_std_logic_vector(PRC,16) when STATE=ST_PR else
+			AOFF;
+	PRX0<='1' when VT24s='1' and capV1S='1' and V1SN='1' and rTMODE='1' and CAPD='1' and capTEXTEN='1' and BNDPEND='0' and PFRST='0' and PFHOLD='0'
+		and SMODE='0' and TXEu='1' and LINECNT>=1 and RBYTES>=32 else '0';
+	--(only where the row after this one starts where it ends, and is moved; a row is made in the time of about 20 bytes)
+	PRN<='1' when PRX0='1' and LINECNT<REQ and DMA0='1' and STPR='0' and RRP='0' else '0';
+	PRZ<='1' when PRX0='1' and LINECNT>=REQ and XREQ='1' and DMXF='1' and F0OK='1' and FOL='1' and RSP='0' and capROWS>=2 else '0';
 	RDA<=ra(STXTADR,RDOFS,RREM,RLA,FOLL,SPLON and FOLL and not PKM,SPLMa,SPLAa);
 	--A request still waiting when 64h, 65h is written moves its row from the new values too
 	EVK<=	0		when DMPD='1' and DNX=0 else
@@ -596,6 +613,7 @@ begin
 	variable iCOUNTER	:integer range 0 to 80;
 	variable iATTRCUL	:integer range 0 to 80;
 	variable iRRK		:integer range 0 to ROWCAP+2;
+	variable rqn		:boolean;	-- a row request in this step
 	variable evu		:boolean;	-- a row start took the write seen in this step
 	variable irk		:integer range 0 to ROWCAP-1;	-- the row read again (SPK or RRK, as in ST_IDLE)
 	begin
@@ -621,6 +639,14 @@ begin
 			-- rCOLOR<='0';
 			BUSREQi<='1';
 			BFGO<='0';
+			PRX<='0';
+			PRC<=0;
+			PRF<='0';
+			PRS<=PR_TXT;
+			PRL<='0';
+			prw<=0;
+			PRLP<='0';
+			PRNO<='0';
 			BFD<='0';
 			lBFGT<='0';
 			BFDN<='0';
@@ -675,7 +701,6 @@ begin
 			HOLDONLY<='0';
 			NOHOLD<='0';
 			PFROW<='0';
-			PFARM<='0';
 			PFOK<='0';
 			PFHOLD<='0';
 			PFRST<='0';
@@ -795,6 +820,10 @@ begin
 				PBWE<='0';
 				DONE<='0';
 				evu:=false;
+				rqn:=false;
+				if(prw>0)then
+					prw<=prw-1;
+				end if;
 				if(SPP='1' and SPE=REPOCH and SPK<LINECNT and FOL='1')then
 					irk:=SPK;
 				elsif(RRK<LEND)then
@@ -839,7 +868,16 @@ begin
 					end if;
 					case STATE is
 					when ST_IDLE =>
-						if(PFRST='1' and BNDPEND='0')then
+						if(PRX='1' and PRN='0' and PRZ='0')then
+							--The next row is not to be moved after all: end the byte under way, as in ST_BFA
+							BFGO<='0';
+							if(BFGT/=lBFGT)then
+								lBFGT<=BFGT;
+								BFDN<=BFGT;
+							elsif(BFGO='0' and brst=0)then
+								PRX<='0';
+							end if;
+						elsif(PFRST='1' and BNDPEND='0')then
 							--The frame start held back at VRET, with the values taken there.
 							if(F0OK='1')then
 								STXTADR<=F0A;
@@ -949,7 +987,7 @@ begin
 								else
 									PFRST<='1';
 								end if;
-							elsif(CAPD='1' and capTEXTEN='1' and LINECNT<REQ and (DMAONr='1' or DMA0='0' or V1SN='0'))then
+							elsif(CAPD='1' and capTEXTEN='1' and LINECNT<REQ and (DMAONr='1' or DMA0='0' or V1SN='0' or PRX='1'))then
 								--Start of a row: as on HRET below. While channel 2 is off the 8257
 								--holds the request: the row waits (a row it does not move does not).
 								CHARCNT<=0;
@@ -965,6 +1003,7 @@ begin
 									RLR<=sat(conv_integer(DMRLR));
 									RRP<='0';
 									evu:=true;
+									PRC<=0;
 									SPLON<='0';
 								elsif(RSP='1' and RSE=REPOCH and LINECNT=0 and FOL='1')then
 									STXTADR<=RSA;
@@ -1006,7 +1045,7 @@ begin
 							elsif(CAPD='1' and capTEXTEN='1' and XREQ='1' and rTMODE='1' and DMXF='0' and V1SN='1')then
 								--The 8257 does not move row 0 of the next frame here: no read-ahead.
 								XREQ<='0';
-							elsif(CAPD='1' and capTEXTEN='1' and XREQ='1' and rTMODE='1' and capROWS>=2 and VT24s='1' and (DMAONr='1' or V1SN='0'))then
+							elsif(CAPD='1' and capTEXTEN='1' and XREQ='1' and rTMODE='1' and capROWS>=2 and VT24s='1' and (DMAONr='1' or V1SN='0' or PRX='1'))then
 								--24kHz, 15kHz: read row 0 of the next frame ahead, as a frame start and
 								--a row start.
 								XREQ<='0';
@@ -1020,6 +1059,7 @@ begin
 									RLR<=sat(conv_integer(DMRLR));
 									RSP<='0';
 									evu:=true;
+									PRC<=0;
 								elsif(RSP='1' and RSE=EPOCH and F0OK='1' and DMXF='1')then
 									STXTADR<=RSA;
 									RREM<=RSR;
@@ -1027,6 +1067,10 @@ begin
 									RLR<=RSC;
 									RSP<='0';
 								else
+									--(bytes moved already are of the row after the last one)
+									if(STXTADR/=FSX)then
+										PRC<=0;
+									end if;
 									STXTADR<=FSX;
 									RREM<=F0R;
 									RLA<=F0B;
@@ -1060,7 +1104,6 @@ begin
 									fATTR(iCOUNTER)<='0';
 								end loop;
 								PFROW<='1';
-								PFARM<='1';
 								PFDIRTY<='0';
 								PFOK<='0';
 								pfROWS<=capROWS;
@@ -1279,7 +1322,16 @@ begin
 							BUSREQi<='1';
 							AOFF<=(others=>'0');
 							BFD<='0';
-							if(VT15s='1')then
+							PRX<='0';
+							if(PRX='1')then
+								--Its first bytes are in the buffer, if they did not run past TC. Else (PRC is 0 if it starts elsewhere
+								--after a write to 64h to 67h) the row is moved from its start.
+								if(PRF=FOLL and (FOLL='0' or RREM>=PRC))then
+									AOFF<=conv_std_logic_vector(PRC,16);
+								end if;
+							elsif(PRL='1')then
+								waitcount<=prw;
+							elsif(VT15s='1')then
 								waitcount<=BFST15;
 							else
 								waitcount<=BFST24;
@@ -1300,8 +1352,9 @@ begin
 							RDADR<=RDA;
 							waitcount<=3;
 							STATE<=ST_BF1;
-						elsif(BNDPEND='1' or TXEu='0')then
-							--a new frame, or no more rows, while the 8257 holds the rest of the row
+						elsif((BNDPEND='1' and (PFROW='0' or CAPD='1' or V1SN='0')) or TXEu='0')then
+							--a new frame, or no more rows, while the 8257 holds the rest of the row (the read-ahead of
+							--row 0 may end in the retrace, before the settings are taken)
 							BFGO<='0';
 							STATE<=ST_BFA;
 						end if;
@@ -1336,12 +1389,44 @@ begin
 							PBWD<=RDDAT;
 							BFDN<=lBFGT;
 							AOFF<=AOFF+1;
+							if(RDDAT(6 downto 4)="110")then
+								PRLP<='1';
+							else
+								PRLP<='0';
+							end if;
+							PRNO<=PRLP and RDDAT(0) and not SPCHR and not LINESKIP;
 							if(conv_integer(AOFF(7 downto 0))+1>=RBYTES)then
 								BFGO<='0';
 								STATE<=ST_BFE;
 							else
 								STATE<=ST_BF;
 							end if;
+						end if;
+					when ST_PR =>
+						--a byte of the next row
+						lBFGT<=BFGT;
+						BUS_USE<='1';
+						MRAM_RDn<='0';
+						RDADR<=RDA;
+						if(PRC=0)then
+							PRF<=FOLL;
+						end if;
+						waitcount<=3;
+						STATE<=ST_PR1;
+					when ST_PR1 =>
+						if(MRAM_WAITr='0')then
+							MRAM_RDn<='1';
+							BUS_USE<='0';
+							PBWE<='1';
+							PBWA<=(not PSL) & conv_std_logic_vector(PRC,8);
+							PBWD<=RDDAT;
+							BFDN<=lBFGT;
+							PRC<=PRC+1;
+							case PRS is
+							when PR_TXT =>	STATE<=ST_RDTXT;
+							when PR_ATR =>	STATE<=ST_RDATR;
+							when others =>	STATE<=ST_SETATR;
+							end case;
 						end if;
 					when ST_BFE =>
 						if(HOLDONLY='1')then
@@ -1362,6 +1447,11 @@ begin
 						if(rTMODE='1' and CHARCNT<HCHR and BFD='0')then
 							--One cycle more, to pay back the cycle spent registering MRAM_WAIT.
 							waitcount<=3;
+						end if;
+						if(PRX='1' and BFGT/=lBFGT)then
+							--a byte of the next row first
+							PRS<=PR_TXT;
+							STATE<=ST_PR;
 						end if;
 					when ST_RDTXT1 =>
 						if(rTMODE='0' or MRAM_WAITr='0' or SBLK='1' or RPTR='1' or BFD='1' or CHARCNT>=HCHR)then
@@ -1412,6 +1502,10 @@ begin
 						if(rTMODE='1' and BFD='0')then
 							--One cycle more, to pay back the cycle spent registering MRAM_WAIT.
 							waitcount<=3;
+						end if;
+						if(PRX='1' and BFGT/=lBFGT)then
+							PRS<=PR_ATR;
+							STATE<=ST_PR;
 						end if;
 					when ST_RDATR1 =>
 						if(rTMODE='0' or MRAM_WAITr='0' or RPTR='1' or BFD='1')then
@@ -1564,6 +1658,10 @@ begin
 							TVRAM_WDAT<='0' & x"80";
 						end if;
 						STATE<=ST_SETATR1;
+						if(PRX='1' and BFGT/=lBFGT)then
+							PRS<=PR_SET;
+							STATE<=ST_PR;
+						end if;
 					when ST_SETATR1 =>
 						TVRAM_WR<='1';
 						CHARCNT<=CHARCNT+1;
@@ -1604,13 +1702,12 @@ begin
 							end if;
 							if(PFROW='1')then
 								PFROW<='0';
-								--Not when VRET rises in this same step (then it did not end before VRET),
-								--nor when a format setting changed while it ran.
-								if((pVRET='0' and VRETr='1') or PFDIRTY='1'
+								--Not when a format setting changed while it ran.
+								if(PFDIRTY='1'
 									or SMODE/=pfSMODE or SPCHR/=pfSPCHR or ATTRLEN/=pfATTRLEN or COLOR/=pfCOLOR or ATTRCOLOR/=pfATTRCOLOR or HCHR/=pfHCHR)then
 									PFOK<='0';
 								else
-									PFOK<=PFARM;
+									PFOK<='1';
 								end if;
 							end if;
 							if(rTMODE='1' and BUSREQi='1')then
@@ -1640,7 +1737,8 @@ begin
 							STATE<=ST_IDLE;
 						else
 							BLKADR<=BLKADR+1;
-							if(VT24s='1' and capTEXTEN='1' and LINECNT<REQ and (DMAONr='1' or DMA0='0' or V1SN='0'))then
+							if(VT24s='1' and (BNDPEND='1' or XREQ='1' or (capTEXTEN='1' and LINECNT<REQ and (DMAONr='1' or DMA0='0' or V1SN='0'))))then
+								--(a short frame can end before the clearing does)
 								STATE<=ST_IDLE;
 							else
 								STATE<=ST_BLANK;
@@ -1708,6 +1806,16 @@ begin
 					end if;
 				end if;
 
+				--The next row is due while this one is made from its buffer (not one with TC in its first bytes)
+				if(BFD='1' and PRX='0' and PRNO='0' and PFROW='0' and BLKR='0' and LINESKIP='0' and prw=0 and (FOLL='0' or RREM<=conv_integer(LINEADD) or RREM-conv_integer(LINEADD)>32) and (STATE=ST_RDTXT or STATE=ST_RDATR or STATE=ST_SETATR)
+					and (PRN='1' or PRZ='1') and DMAONr='1')then
+					PRX<='1';
+					PRC<=0;
+					BFGO<='1';
+				elsif(BFD='1' and PRX='1' and PRN='0' and PRZ='0')then
+					--not to be moved after all: ST_IDLE ends it
+					BFGO<='0';
+				end if;
 				--V1S: count rasters and row requests.
 				if(TXEu='0')then
 					STP<='0';
@@ -1731,7 +1839,6 @@ begin
 					RASTER<=0;
 					REQ<=0;
 					XREQ<='0';
-					PFARM<='0';
 					BNDPEND<='1';
 					CAPD<='0';
 					BLANKD<='0';
@@ -1776,6 +1883,11 @@ begin
 								REQLINE<=VIV-20;
 							end if;
 							CAPD<='1';
+							--a read-ahead still running is not used
+							if(PFROW='1')then
+								PFDIRTY<='1';
+								PFOK<='0';	-- (it may end in this step)
+							end if;
 							DUTQ<='1';
 							--A read-ahead taken with other screen settings is not used.
 							if((PFOK='1' or PFHOLD='1') and (V1S='0' or VT24s/=pfVT24 or VT15s/=pfVT15 or TXCu/=pfTEXTEN
@@ -1784,15 +1896,18 @@ begin
 							end if;
 						elsif(CAPD='1' and RASTER+1=REQLINE and REQ<capROWS)then
 							REQ<=REQ+1;
+							rqn:=true;
 							REQLINE<=REQLINE+capCHRL;
 						elsif(CAPD='1' and RASTER+1=REQLINE and VT24s='1' and capV1S='1')then
 							--One row after the last row: the read-ahead of row 0, or the bytes alone (HOLDONLY).
 							XREQ<='1';
+							rqn:=true;
 							REQLINE<=REQLINE+capCHRL;
 						end if;
 						if(CAPD='1' and RASTER+1=REQLINE and TXEu='1'
 							and ((REQ>0 and REQ<capROWS and DMA0='1') or (REQ>=capROWS and DMAX='0'))
 							and (STP='0' or REQ<=STK or REQ>=capROWS)
+							and (PRNO='0' or (BFD='0' and STATE/=ST_BFE) or REQ>=capROWS)	-- (STP is set when the row is made)
 							and (SMODE='0' or REQ>=capROWS or (REQ mod 2)=0))then
 							DMAT<=DMAT+1;
 							DMAN<=LINEADD(7 downto 0);
@@ -1835,9 +1950,22 @@ begin
 					end if;
 				end if;
 
+				if(rqn)then
+					if(VT24s='1' and (BFD='1' or STATE=ST_BF or STATE=ST_BF1 or STATE=ST_BFE))then
+						PRL<='1';
+					else
+						PRL<='0';
+					end if;
+					if(VT15s='1')then
+						prw<=BFST15;
+					else
+						prw<=BFST24;
+					end if;
+				end if;
+
 				--CRTC RESET: white and no decoration from now on; the next frame starts so. A row 0 read ahead
-				--with the old attribute is not used: one still running or ended before the
-				--retrace is dropped, and one already taken is read again at its row.
+				--with the old attribute is not used: one still running or ended before
+				--CAPLINE is dropped, and one already taken is read again at its row.
 				rCRTRST<=CRTRST;
 				if(CRTRST/=rCRTRST)then
 					--white, the decoration cleared (fhp15 RK: a reverse carried from the rows ends at a reset)
