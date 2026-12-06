@@ -135,8 +135,7 @@ signal	STATE,lSTATE	:state_t;
 --	constant ST_VIDREAD	:integer	:=8;
 --	constant ST_SUBREAD	:integer	:=9;
 --	constant ST_SUBWRITE:integer	:=10;
-constant INITR_TIMES	:integer	:=20;
-signal	INITR_COUNT	:integer range 0 to INITR_TIMES;
+constant INITR_TIMES	:integer	:=20;	--counted in REFCNT
 constant INITTIMERCNT:integer	:=1000;
 signal	INITTIMER	:integer range 0 to INITTIMERCNT;
 constant clockwtime	:integer	:=50000;	--usec
@@ -150,6 +149,7 @@ signal	clkcount	:integer range 0 to 18;
 constant allzero	:std_logic_vector(12 downto 0)	:=(others=>'0');
 
 constant REFINT		:integer	:=CLKMHZ*REFCYC/20;
+--rounds left before a refresh is forced (the init refreshes are counted in it too)
 signal	REFCNT	:integer range 0 to REFINT-1;
 signal	SUBCLKb	:std_logic;
 -- signal	CLKMb	:std_logic;
@@ -218,6 +218,7 @@ signal	SUBCSFT		:std_logic_vector(18 downto 0);
 signal	nextsubc	:std_logic_vector(18 downto 0);
 signal	nextcpuc	:std_logic_vector(18 downto 0);
 begin
+	assert INITR_TIMES<=REFINT-1 report "REFCNT is too narrow for the init refreshes" severity failure;
 	
 	monout<="00000001" when STATE=ST_REFRSH else
 			"00000010" when STATE=ST_READ or STATE=ST_READ2 else
@@ -252,7 +253,6 @@ begin
 			MEMDATOE	<='0';
 			STATE		<=ST_INITPALL;
 			lSTATE		<=ST_INITPALL;
-			INITR_COUNT	<=INITR_TIMES;
 			INITTIMER	<=INITTIMERCNT;
 			CLOCKWAIT	<=cwaitcnt;
 			clkcount	<=0;
@@ -785,7 +785,8 @@ begin
 						MEMADR(12 downto 11)	<="11";
 						MEMDAT		<=ALUWD1 & ALUWD0;
 						MEMDATOE	<='1';
-					elsif(STATE=ST_REFRSH and SUBJOB=JOB_NOP and CPUJOB=JOB_RD and (CPUADRb(AWIDTH-1 downto 15)/=ADDR_GVRAM(AWIDTH-1 downto 15) or CPURDV2b='1'))then
+					-- When REFCNT has run out, window 2 refreshes: a main CPU read waits a round.
+					elsif(STATE=ST_REFRSH and SUBJOB=JOB_NOP and CPUJOB=JOB_RD and REFCNT/=0 and (CPUADRb(AWIDTH-1 downto 15)/=ADDR_GVRAM(AWIDTH-1 downto 15) or CPURDV2b='1'))then
 						-- Window 1 was idle: serve a main CPU read that arrived after the slot 18 arbitration.
 						if(CPUADRb(AWIDTH-1 downto 15)=ADDR_GVRAM(AWIDTH-1 downto 15))then
 							STATE<=ST_VREAD2;
@@ -804,9 +805,10 @@ begin
 						MEMADR		<=CPUADRb(AWIDTH-3 downto CAWIDTH);
 						MEMDATOE		<='0';
 						CPUJOB		<=JOB_NOP;
-					-- A waiting sub CPU access takes window 2 even when window 1 was idle.
+					-- A waiting sub CPU access takes window 2 even when window 1 was idle,
+					-- except when REFCNT has run out.
 					-- Window 1 is idle more often now that main CPU reads can use window 2.
-					elsif((STATE=ST_REFRSH and SUBJOB=JOB_NOP) or STATE=ST_INITREF or STATE=ST_INITPALL or STATE=ST_SUBREAD or STATE=ST_SUBWRITE)then	-- refresh
+					elsif((STATE=ST_REFRSH and (SUBJOB=JOB_NOP or REFCNT=0)) or (STATE=ST_FDEWRITE and REFCNT=0) or STATE=ST_INITREF or STATE=ST_INITPALL or STATE=ST_SUBREAD or STATE=ST_SUBWRITE)then	-- refresh
 --					if(((STATE=ST_VREAD or STATE=ST_READ or STATE=ST_WRITE)) or STATE=ST_REFRSH or STATE=ST_INITREF or STATE=ST_INITPALL)then	-- refresh
 						MEMCKE		<='1';	--Auto refresh
 						MEMCS_N		<='0';
@@ -820,7 +822,7 @@ begin
 						MEMADR(10 downto 0)	<=(others=>'0');
 						MEMADR(12 downto 11)	<="11";
 						MEMDATOE		<='0';
-						if(STATE/=ST_REFRSH and STATE/=ST_INITREF and STATE/=ST_INITPALL )then
+						if(STATE/=ST_INITREF and STATE/=ST_INITPALL )then
 							STATE<=ST_REFRSH;
 							REFCNT<=REFINT-1;
 						end if;
@@ -852,7 +854,7 @@ begin
 						MEMADR		<=SUBADRb(AWIDTH-3 downto CAWIDTH);
 						MEMDATOE		<='0';
 						SUBJOB		<=JOB_NOP;
-					elsif((STATE=ST_FDEREAD or STATE=ST_FDEWRITE or STATE=ST_FECREAD or STATE=ST_FECWRITE or STATE=ST_SNDREAD or STATE=ST_SNDWRITE) and CPUJOB=JOB_RD and (CPUADRb(AWIDTH-1 downto 15)/=ADDR_GVRAM(AWIDTH-1 downto 15) or CPURDV2b='1'))then
+					elsif((STATE=ST_FDEREAD or STATE=ST_FDEWRITE or STATE=ST_FECREAD or STATE=ST_FECWRITE or STATE=ST_SNDREAD or STATE=ST_SNDWRITE) and CPUJOB=JOB_RD and REFCNT/=0 and (CPUADRb(AWIDTH-1 downto 15)/=ADDR_GVRAM(AWIDTH-1 downto 15) or CPURDV2b='1'))then
 						-- Window 1 went to FDC/FDC-EC/sound: serve the waiting main CPU read here.
 						if(CPUADRb(AWIDTH-1 downto 15)=ADDR_GVRAM(AWIDTH-1 downto 15))then
 							STATE<=ST_VREAD2;
@@ -1278,18 +1280,24 @@ begin
 					MEMDATOE	<='0';
 					if(STATE=ST_INITPALL)then
 						STATE<=ST_INITREF;
-						INITR_COUNT<=INITR_TIMES;
+						REFCNT<=INITR_TIMES;
 					elsif(STATE=ST_INITREF)then
-						if(INITR_COUNT>0)then
-							INITR_COUNT<=INITR_COUNT-1;
+						if(REFCNT>0)then
+							REFCNT<=REFCNT-1;
 						else
 							STATE<=ST_INITMRS;
 						end if;
 					else
 						if(REFCNT=0)then
-							STATE<=ST_REFRSH;
-							REFCNT<=REFINT-1;
+							-- A write waits a round at most (below): it takes window 1, and window 2 refreshes.
+							if(FDEJOB=JOB_WR)then
+								STATE<=ST_FDEWRITE;
+								FDEWDEF<='0';
+							else
+								STATE<=ST_REFRSH;
+							end if;
 						else
+							REFCNT<=REFCNT-1;
 							-- The FD emulator reads ahead as the disk turns, motor on or off,
 							-- with no client waiting for it: a waiting main CPU access goes first,
 							-- or a disk in a drive slows the CPU by up to 0.25%.
@@ -1326,7 +1334,6 @@ begin
 									elsif(SUBJOB=JOB_WR)then
 										STATE<=ST_SUBWRITE;
 									else
-										REFCNT<=REFINT-1;
 										STATE<=ST_REFRSH;
 									end if;
 								end if;
@@ -1342,7 +1349,6 @@ begin
 										STATE<=ST_SUBWRITE;
 									else
 										STATE<=ST_REFRSH;
-										REFCNT<=REFINT-1;
 									end if;
 								end if;
 							end if;
