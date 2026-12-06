@@ -425,9 +425,15 @@ cmt_deck cmt_deck_i
 wire cmt_line_hold = cmt_play_run | cmt_rec_run | cmt_ser_busy | cmt_cap_busy;
 
 // Rate and shape are taken only while no frame is being sent; the CPU may rewrite them at
-// any time. A change while frames follow each other waits until the line is idle, so the
-// image and the 8251's clock change together.
+// any time. A change by the CPU while frames follow each other waits until the line is idle,
+// so a .cmt image and the 8251's clock change together.
 reg       cmt_baud_hold  = 1'b0;
+// A .t88 image is sent at the rate written in its data block, a .cmt image at the CPU's rate.
+// The 8251 always receives at the CPU's rate, so a 600 baud image read with CAS1: fails as on
+// a PC-8801FH.
+wire      cmt_is_t88, cmt_t88_speed1200;
+wire      cmt_tx_1200 = cmt_is_t88 ? cmt_t88_speed1200 : tape_1200;
+reg       cmt_tx_hold    = 1'b0;
 reg [3:0] cmt_fmt_bits_h = 4'd8;
 reg       cmt_fmt_pen_h  = 1'b0;
 reg       cmt_fmt_podd_h = 1'b0;
@@ -435,6 +441,7 @@ reg [1:0] cmt_fmt_stop_h = 2'd2;
 always @(posedge clk_sys) begin
 	if (!cmt_rst_n) begin
 		cmt_baud_hold  <= 1'b0;
+		cmt_tx_hold    <= 1'b0;
 		cmt_fmt_bits_h <= 4'd8;
 		cmt_fmt_pen_h  <= 1'b0;
 		cmt_fmt_podd_h <= 1'b0;
@@ -442,6 +449,7 @@ always @(posedge clk_sys) begin
 	end
 	else if (!cmt_ser_busy) begin
 		cmt_baud_hold  <= tape_1200;
+		cmt_tx_hold    <= cmt_tx_1200;
 		cmt_fmt_bits_h <= cmt_data_bits;
 		cmt_fmt_pen_h  <= cmt_parity_en;
 		cmt_fmt_podd_h <= cmt_parity_odd;
@@ -449,16 +457,25 @@ always @(posedge clk_sys) begin
 	end
 end
 
-// No frame starts on the clock the held values change.
-wire cmt_cfg_new = (tape_1200 != cmt_baud_hold) | (cmt_data_bits != cmt_fmt_bits_h) |
+// No frame starts on the clock the held values change. When a .t88 image's rate changes,
+// the next frame also waits for the line to go idle, since data blocks may follow without a gap
+// (and so does a .cmt mounted while the last .t88 rate is still held). cmt_tx_wait is the real
+// gate: cmt_cfg_new only stops a frame on an idle clock, and the next block can start while busy.
+wire cmt_tx_new  = (cmt_tx_1200 != cmt_tx_hold);
+wire cmt_tx_wait = cmt_is_t88 ? cmt_tx_new : (cmt_tx_hold != cmt_baud_hold);
+wire cmt_cfg_new = (tape_1200 != cmt_baud_hold) | cmt_tx_new | (cmt_data_bits != cmt_fmt_bits_h) |
                    (cmt_parity_en != cmt_fmt_pen_h) | (cmt_parity_odd != cmt_fmt_podd_h) |
                    (cmt_stop_bits != cmt_fmt_stop_h);
-wire cmt_run      = cmt_play_run & cmt_mode_ok & ~(~cmt_ser_busy & cmt_cfg_new);
+wire cmt_run_frame = cmt_play_run & cmt_mode_ok & ~(~cmt_ser_busy & cmt_cfg_new);
+wire cmt_run       = cmt_run_frame & ~cmt_tx_wait;
 
 // clocks per bit, minus one: (D+1) x 2 x 16
 wire [10:0] cmt_com_div = (cmt_line_hold & cmt_mode_ok) ? (cmt_baud_hold ? CMT_DIV_1200 : CMT_DIV_600)
                                                        : CMT_DIV_9600;
 wire [15:0] cmt_div     = ((16'(cmt_com_div) + 16'd1) << 5) - 16'd1;
+wire [10:0] cmt_tx_com_div = (cmt_line_hold & cmt_mode_ok) ? (cmt_tx_hold ? CMT_DIV_1200 : CMT_DIV_600)
+                                                          : CMT_DIV_9600;
+wire [15:0] cmt_tx_div     = ((16'(cmt_tx_com_div) + 16'd1) << 5) - 16'd1;
 
 // The USART clock follows the image while it holds the line, otherwise the ADC tape
 // while its motor runs, otherwise the RS-232C rate as before.
@@ -481,8 +498,8 @@ wire cmt_rxd = cmt_line_hold ? cmt_txd : (cmt_line_mark | ~tape_on) ? 1'b1 : tap
 // A frame still being sent comes before the record that follows it.
 wire img_mark  = cmt_ser_busy ?  cmt_txd : cmt_mark;
 wire img_space = cmt_ser_busy ? ~cmt_txd : cmt_space;
-wire dcd_mark  = cmt_line_mark ? cmt_run & img_mark  : tape_mark;
-wire dcd_space = cmt_line_mark ? cmt_run & img_space : tape_space;
+wire dcd_mark  = cmt_line_mark ? cmt_run_frame & img_mark  : tape_mark;
+wire dcd_space = cmt_line_mark ? cmt_run_frame & img_space : tape_space;
 reg  dcd_hold = 1'b0, cmt_dcd = 1'b0, tape_run_d = 1'b0;
 always @(posedge clk_sys) begin
 	tape_run_d <= tape_run;
@@ -537,7 +554,7 @@ cmt_play #(.TICK_CLK(CMT_SYSCLK_HZ/4800)) cmt_play_i
 	.sd_buff_dout(sd_buff_dout),
 	.sd_buff_wr(sd_buff_wr & own_tape),
 
-	.div(cmt_div),
+	.div(cmt_tx_div),
 	.data_bits(cmt_fmt_bits_h),
 	.parity_en(cmt_fmt_pen_h),
 	.parity_odd(cmt_fmt_podd_h),
@@ -547,14 +564,14 @@ cmt_play #(.TICK_CLK(CMT_SYSCLK_HZ/4800)) cmt_play_i
 	.ser_busy(cmt_ser_busy),
 	.ser_load(),
 
-	.is_t88(),
+	.is_t88(cmt_is_t88),
 	.eof(),
 	.no_file(),
 	.carrier(cmt_mark),
 	.space(cmt_space),
 	.t88_done(),
 	.t88_bad_tag(),
-	.t88_speed_1200()
+	.t88_speed_1200(cmt_t88_speed1200)
 );
 
 // Recording: the 8251's transmit line is captured byte by byte and written to the mounted
