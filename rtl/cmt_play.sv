@@ -141,7 +141,7 @@ cmt_t88 #(.TICK_CLK(TICK_CLK)) cmt_t88_i
 	.obyte_ack(ser_ack & is_t88),
 	.ser_busy(ser_busy),
 
-		// reported only; the rate follows port 30h bit 4
+		// the top level sends the image at this rate
 	.speed_1200(t88_speed_1200),
 	.carrier(carrier),
 	.space(space),
