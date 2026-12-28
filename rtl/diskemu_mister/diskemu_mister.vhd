@@ -331,6 +331,7 @@ signal	fsize1	:std_logic_vector(31 downto 0);
 signal	scanlim	:std_logic_vector(31 downto 0);
 signal	tracklenm	:std_logic_vector(31 downto 0);
 signal	curfsize	:std_logic_vector(31 downto 0);
+signal	svfsize	:std_logic_vector(31 downto 0);	-- fsize0 or fsize1, for the drive being saved
 signal	svmount	:std_logic;
 signal	relok	:std_logic;
 signal	relfit	:std_logic;
@@ -353,7 +354,7 @@ signal	ovllen	:std_logic_vector(15 downto 0);	-- size of the long sector's data
 --the tables are block RAMs, read one entry at a time (the read data comes 2 clocks after the address)
 type ovtram_t is array(0 to 31) of std_logic_vector(45 downto 0);	-- C H R N & position of an ID found
 type ovfpram_t is array(0 to 63) of std_logic_vector(14 downto 0);	-- placed & position of a d88 sector behind
-type ovfhram_t is array(0 to 63) of std_logic_vector(31 downto 0);	-- image address of its header
+type ovfhram_t is array(0 to 63) of std_logic_vector(23 downto 0);	-- image address of its header (below 16MB: ia24)
 signal	tram	:ovtram_t;
 signal	fpram	:ovfpram_t;
 signal	fhram	:ovfhram_t;
@@ -382,9 +383,10 @@ signal	t_wd,t_q	:std_logic_vector(45 downto 0);
 signal	fp_wd,fp_q	:std_logic_vector(14 downto 0);
 signal	fh_wd,fh_q	:std_logic_vector(31 downto 0);
 signal	prevok	:std_logic;
-signal	prevpos	:std_logic_vector(13 downto 0);
-signal	ovacc	:std_logic_vector(27 downto 0);
-signal	tn		:integer range 0 to 32;
+signal	ovacc	:std_logic_vector(20 downto 0);	-- at most 16383 + 65*16383
+--(the signals below are also the scan of the planned track, fs_pl*: tn the marks found, soff and sr the scan, mj and mq the sectors, mk a mark;
+--see mhead)
+signal	tn		:integer range 0 to 64;
 signal	fn		:integer range 0 to 64;
 signal	fany	:std_logic;
 signal	sr		:std_logic_vector(63 downto 0);
@@ -392,18 +394,19 @@ signal	sbyte	:std_logic_vector(7 downto 0);
 signal	sbit	:integer range 0 to 7;
 signal	soff	:std_logic_vector(15 downto 0);
 signal	mj,mk,mq	:integer range 0 to 64;
+--(the long sector's sectors behind (fs_ov*) and the planned track (fs_pl*) never come in one track: the plan is
+--made only with no sector of 4096 bytes or more, and each sets mhead at its start, so they share these)
 signal	mhead	:std_logic_vector(31 downto 0);
 signal	mchrn	:std_logic_vector(31 downto 0);
-signal	mlen	:std_logic_vector(7 downto 0);
 signal	mlen16	:std_logic_vector(15 downto 0);	-- size of the d88 sector being matched
-signal	mst		:std_logic_vector(7 downto 0);	-- its d88 status
+signal	mstb0	:std_logic;	-- its d88 status is B0h
 signal	pgood	:std_logic;	-- the sector matched last is built with a good data CRC (its d88 status is not b0)
 signal	pend	:std_logic_vector(16 downto 0);	-- where its data and CRC end if built at its ID
 signal	ovlbad	:std_logic;	-- a sector with a good CRC would be cut by the next one
 signal	minstep	:std_logic_vector(13 downto 0);
 signal	ilo,ihi	:integer range 0 to 64;
-signal	ilopos	:std_logic_vector(13 downto 0);
-signal	inum	:std_logic_vector(13 downto 0);
+signal	ilopos	:std_logic_vector(13 downto 0);	-- in fs_ovi1s/fs_ovi1 the place of the entry ilo (the step search), from fs_ovi2 on that of the last found one
+signal	inum	:std_logic_vector(6 downto 0);	-- an entry number, 0 to 64
 signal	iq		:std_logic_vector(13 downto 0);
 signal	ifill	:std_logic_vector(13 downto 0);
 signal	bj		:integer range 0 to 64;
@@ -418,11 +421,11 @@ signal	bcap	:std_logic_vector(13 downto 0);	-- end of the sector being built
 signal	ovmode	:std_logic;	-- this track is built at the planned places
 signal	psov	:std_logic;	-- a sector of 6144 bytes or more is in the track (laid out as above)
 signal	ps4k	:std_logic;	-- a sector of 4096 to 6143 bytes is in the track
-signal	pssum2	:std_logic_vector(17 downto 0);	-- length of the track built in order with GAP3 26
+signal	pssum2	:std_logic_vector(13 downto 0);	-- length of the track built in order with GAP3 26; stops once past 8032
 type plmark_t is array(0 to 63) of std_logic_vector(51 downto 0);	-- marks found: sector & place in its data & C H R N
 type plsect_t is array(0 to 63) of std_logic_vector(55 downto 0);	-- C H R N & size & status of each sector
 type plpos_t is array(0 to 63) of std_logic_vector(22 downto 0);	-- ID position & placed in a parent & parent & rule
-type plhead_t is array(0 to 63) of std_logic_vector(31 downto 0);	-- image address of its header
+type plhead_t is array(0 to 63) of std_logic_vector(23 downto 0);	-- image address of its header (below 16MB: ia24)
 signal	ctram	:plmark_t;
 signal	csiram	:plsect_t;
 signal	cspram	:plpos_t;
@@ -433,27 +436,27 @@ signal	ct_wd,ct_q	:std_logic_vector(51 downto 0);
 signal	csi_wd,csi_q	:std_logic_vector(55 downto 0);
 signal	csp_wd,csp_q	:std_logic_vector(22 downto 0);
 signal	cfh_wd,cfh_q	:std_logic_vector(31 downto 0);
-signal	ctn		:integer range 0 to 64;	-- marks in the table
 signal	pn		:integer range 0 to 64;	-- sectors in the track
-signal	pj,pi,pk	:integer range 0 to 64;
-signal	ptstart	:integer range 0 to 64;	-- first mark of sector pj
-signal	phead	:std_logic_vector(31 downto 0);
-signal	pchrn	:std_logic_vector(31 downto 0);	-- C H R N of sector pj
-signal	ichrn	:std_logic_vector(31 downto 0);	-- the same of sector pi
-signal	plen	:std_logic_vector(15 downto 0);
+signal	ptstart	:integer range 0 to 64;	-- first mark of sector mj
+signal	ichrn	:std_logic_vector(31 downto 0);	-- C H R N of sector mq
 signal	pst		:std_logic_vector(7 downto 0);
 signal	ppos,pnxt,ipos,plast	:std_logic_vector(15 downto 0);
 signal	pset,pfound,pany	:std_logic;
 signal	ppar,mpar	:std_logic_vector(5 downto 0);
 signal	mrel	:std_logic_vector(13 downto 0);
 signal	phow	:std_logic_vector(1 downto 0);
-signal	csr		:std_logic_vector(55 downto 0);	-- the 7 bytes before
-signal	csoff	:std_logic_vector(15 downto 0);
 -- GAP3: standard format values when the whole track fits in one revolution, else 26/13 as before
 signal	usestd	:std_logic;
 signal	gap3sel	:integer range 0 to 127;
 signal	pscnt	:std_logic_vector(15 downto 0);
 signal	psaddr	:std_logic_vector(31 downto 0);
+--The image addresses are kept below 16MB (a disk of a D88 is a few MB): the upper 8 bits are cleared where one is set
+--(disksize too, as it is also an address; not newlen, disksize0 and bound: they are compared with the 4MB limit
+--and the room, as before)
+function ia24(a :std_logic_vector(31 downto 0)) return std_logic_vector is
+begin
+	return x"00" & a(23 downto 0);
+end function;
 signal	pslen	:std_logic_vector(15 downto 0);
 signal	pssum	:std_logic_vector(17 downto 0);
 signal	pslimit	:std_logic_vector(17 downto 0);
@@ -759,6 +762,7 @@ port(
 end component;
 
 begin
+	svfsize<=fsize0 when emustate=es_fsave0 else fsize1;
 	relfit<='1' when disksize0<=x"00400000" and ((disksize+newlen+x"000001ff") and x"fffffe00")<=x"00400000" else '0';
 
 	
@@ -1189,8 +1193,18 @@ begin
 	
 	process(sclk,rstn)
 	variable swait	:integer range 0 to 3;
-	variable ia_b,ia_o	:std_logic_vector(31 downto 0);	-- the next image address: a base and an offset
+	-- the next image address: a base (which register, picked once below) and an offset
+	type ia_base_t is (ib_allot,ib_track,ib_cursect,ib_fh,ib_haddr,ib_img,ib_mhead,ib_nxtsect,ib_ovl,ib_ps,ib_zero);
+	variable ia_k	:ia_base_t;
+	-- and the offset: a constant (ia_oc) or one of the sums, picked the same way
+	type ia_off_t is (io_c,io_wb20,io_wbm4,io_wb1c,io_s10,io_s,io_trk);
+	variable ia_ok	:ia_off_t;
+	variable ia_oc	:std_logic_vector(9 downto 0);
+	variable ia_b,ia_o	:std_logic_vector(31 downto 0);
 	variable ia_s	:boolean;
+	-- the next track address: which of its values, set in the states and taken once below
+	type tc_op_t is (tc_hold,tc_inc,tc_zero,tc_csp,tc_bpos,tc_last);
+	variable tc_op	:tc_op_t;
 	variable ovb	:std_logic_vector(16 downto 0);
 	variable csb	:std_logic_vector(63 downto 0);
 	variable vpos,vcand	:std_logic_vector(15 downto 0);
@@ -1257,6 +1271,9 @@ begin
 			fde_modeset<="00";
 		elsif(sclk' event and sclk='1')then
 			ia_s:=false;
+			-- (the codes start from a value each clock: kept from the last clock they would be registers)
+			ia_k:=ib_zero; ia_ok:=io_c; ia_oc:=(others=>'0');
+			tc_op:=tc_hold;
 			img_rd<='0';
 			img_wr<='0';
 			img_sync<='0';
@@ -1283,12 +1300,12 @@ begin
 					if(proc_begin='1')then
 						case emustate is
 						when es_fload0 | es_fsave0 =>
-							ia_b:=x"00000000"; ia_o:=x"00000000"; ia_s:=true;
+							ia_k:=ib_zero; ia_ok:=io_c; ia_oc:="00"&x"00"; ia_s:=true;
 							img_unit<='0';
 							img_rd<='1';
 							fdstate<=fs_loadtbl0;
 						when es_fload1 | es_fsave1 =>
-							ia_b:=x"00000000"; ia_o:=x"00000000"; ia_s:=true;
+							ia_k:=ib_zero; ia_ok:=io_c; ia_oc:="00"&x"00"; ia_s:=true;
 							img_unit<='1';
 							img_rd<='1';
 							fdstate<=fs_loadtbl0;
@@ -1297,7 +1314,7 @@ begin
 					end if;
 				when fs_loadtbl0 =>
 					if(img_busy='0')then
-						ia_b:=x"00000000"; ia_o:=x"00000200"; ia_s:=true;
+						ia_k:=ib_zero; ia_ok:=io_c; ia_oc:="10"&x"00"; ia_s:=true;
 						trackno<=(others=>'0');
 						img_rd<='1';
 						fdstate<=fs_loadtbl1;
@@ -1340,7 +1357,7 @@ begin
 					swait:=2;
 					fdstate<=fs_loadshead;
 				when fs_loadshead =>
-					cursecthead<=haddr;
+					cursecthead<=ia24(haddr);
 					ovmode<='0';
 					ovl<='0';
 					ovlseen<='0';
@@ -1361,12 +1378,12 @@ begin
 					when others=>
 					end case;
 					if(haddr=x"00000000")then				-- unformat
-						track_curaddr<=(others=>'0');
+						tc_op:=tc_zero;
 						trackwrdat<=x"024e";	-- unformatted: fill with MFM so a turn takes as long as a formatted one (FM words play at half speed)
 						trackwr<='1';
 						fdstate<=fs_gap4;
 					else
-						ia_b:=haddr; ia_o:=x"00000006"; ia_s:=true;
+						ia_k:=ib_haddr; ia_ok:=io_c; ia_oc:="00"&x"06"; ia_s:=true;
 						img_rd<='1';
 						fdstate<=fs_loadsheadw;
 					end if;
@@ -1380,7 +1397,7 @@ begin
 							-- mfm1<=not img_rddat(6);
 						when others =>
 						end case;
-						track_curaddr<=(others=>'0');
+						tc_op:=tc_zero;
 						if(img_rddat(6)='0')then
 							bytecount<=80;
 							trackwrdat<=x"024e";
@@ -1390,14 +1407,14 @@ begin
 						end if;
 						trackwr<='1';
 						swait:=1;
-						ia_b:=haddr; ia_o:=x"00000004"; ia_s:=true;
+						ia_k:=ib_haddr; ia_ok:=io_c; ia_oc:="00"&x"04"; ia_s:=true;
 						img_rd<='1';
 						fdstate<=fs_loadsectorsl;
 					end if;
 				when fs_loadsectorsl =>
 					if(img_busy='0')then
 						numsect(7 downto 0)<=img_rddat;
-						ia_b:=haddr; ia_o:=x"00000005"; ia_s:=true;
+						ia_k:=ib_haddr; ia_ok:=io_c; ia_oc:="00"&x"05"; ia_s:=true;
 						swait:=1;
 						fdstate<=fs_loadsectorsh;
 					end if;
@@ -1410,20 +1427,20 @@ begin
 				when fs_psinit =>
 					-- pre-scan the sector headers: use the standard GAP3 only if the whole track fits
 					pscnt<=numsect;
-					psaddr<=cursecthead;
+					psaddr<=ia24(cursecthead);
 					pssum<="00" & x"0092";		-- 146: GAP4a, sync, IAM, GAP1
-					pssum2<="00" & x"0092";
+					pssum2<="00" & x"092";
 					psov<='0';
 					ps4k<='0';
 					if(numsect=x"0000")then				-- a header with no sectors: unformatted, like haddr=0
 						usestd<='0';
-						track_curaddr<=(others=>'0');
+						tc_op:=tc_zero;
 						trackwrdat<=x"024e";	-- unformatted: MFM, as above
 						trackwr<='1';
 						fdstate<=fs_gap4;
 					else
 						usestd<='1';
-						ia_b:=cursecthead; ia_o:=x"00000006"; ia_s:=true;
+						ia_k:=ib_cursect; ia_ok:=io_c; ia_oc:="00"&x"06"; ia_s:=true;
 						img_rd<='1';
 						swait:=1;
 						fdstate<=fs_psden;
@@ -1434,7 +1451,7 @@ begin
 							usestd<='0';
 							fdstate<=fs_gap0;
 						else
-							ia_b:=psaddr; ia_o:=x"0000000e"; ia_s:=true;
+							ia_k:=ib_ps; ia_ok:=io_c; ia_oc:="00"&x"0e"; ia_s:=true;
 							img_rd<='1';
 							swait:=1;
 							fdstate<=fs_pslenl;
@@ -1443,7 +1460,7 @@ begin
 				when fs_pslenl =>
 					if(img_busy='0')then
 						pslen(7 downto 0)<=img_rddat;
-						ia_b:=psaddr; ia_o:=x"0000000f"; ia_s:=true;
+						ia_k:=ib_ps; ia_ok:=io_c; ia_oc:="00"&x"0f"; ia_s:=true;
 						img_rd<='1';
 						swait:=1;
 						fdstate<=fs_pslenh;
@@ -1456,15 +1473,16 @@ begin
 				when fs_psadd =>
 					-- 62 bytes of sync, marks, ID, CRCs and GAP2 per MFM sector
 					pssum<=pssum+("00" & efflen(pslen))+std_logic_vector(ieee.numeric_std.to_unsigned(62+stdgap(pslen),18));
-					if(pssum2<"01" & x"0000")then
-						pssum2<=pssum2+("00" & efflen(pslen))+std_logic_vector(ieee.numeric_std.to_unsigned(88,18));
+					--only read with no sector of 4096 bytes or more, so it is at most 8032+4095+88
+					if(pssum2<=std_logic_vector(ieee.numeric_std.to_unsigned(8032,14)))then
+						pssum2<=pssum2+std_logic_vector(ieee.numeric_std.resize(ieee.numeric_std.unsigned(efflen(pslen)),14))+std_logic_vector(ieee.numeric_std.to_unsigned(88,14));
 					end if;
 					if(pslen>=x"1800")then
 						psov<='1';
 					elsif(pslen>=x"1000")then
 						ps4k<='1';
 					end if;
-					psaddr<=psaddr+pslen+x"10";
+					psaddr<=ia24(psaddr+pslen+x"10");
 					pscnt<=pscnt-1;
 					fdstate<=fs_pschk;
 				when fs_pschk =>
@@ -1473,14 +1491,14 @@ begin
 					end if;
 					if(pscnt=x"0000")then
 						if(mfm='1' and diskmode(1)='0' and ddmode='0' and numsect<=x"0040" and psov='0' and ps4k='0'
-							and pssum2>std_logic_vector(ieee.numeric_std.to_unsigned(8032,18)))then
+							and pssum2>std_logic_vector(ieee.numeric_std.to_unsigned(8032,14)))then
 							--in order it does not fit even in the long track (sectors behind would be lost): plan it
 							fdstate<=fs_pl0;
 						else
 							fdstate<=fs_gap0;
 						end if;
 					else
-						ia_b:=psaddr; ia_o:=x"00000006"; ia_s:=true;
+						ia_k:=ib_ps; ia_ok:=io_c; ia_oc:="00"&x"06"; ia_s:=true;
 						img_rd<='1';
 						swait:=1;
 						fdstate<=fs_psden;
@@ -1489,7 +1507,7 @@ begin
 					if(trackbusy='0')then
 						if(bytecount>1)then
 							bytecount<=bytecount-1;
-							track_curaddr<=track_curaddr+1;
+							tc_op:=tc_inc;
 							trackwr<='1';
 							swait:=1;
 						else
@@ -1500,7 +1518,7 @@ begin
 								trackwrdat<=x"0000";
 								bytecount<=6;
 							end if;
-							track_curaddr<=track_curaddr+1;
+							tc_op:=tc_inc;
 							trackwr<='1';
 							swait:=1;
 							fdstate<=fs_syncp;
@@ -1510,7 +1528,7 @@ begin
 					if(trackbusy='0')then
 						if(bytecount>1)then
 							bytecount<=bytecount-1;
-							track_curaddr<=track_curaddr+1;
+							tc_op:=tc_inc;
 							trackwr<='1';
 							swait:=1;
 						else
@@ -1522,7 +1540,7 @@ begin
 								trackwrdat<=x"01fc";
 								fdstate<=fs_am1;
 							end if;
-							track_curaddr<=track_curaddr+1;
+							tc_op:=tc_inc;
 							trackwr<='1';
 							swait:=1;
 						end if;
@@ -1535,7 +1553,7 @@ begin
 							trackwrdat<=x"02fc";
 							fdstate<=fs_am1;
 						end if;
-						track_curaddr<=track_curaddr+1;
+						tc_op:=tc_inc;
 						trackwr<='1';
 						swait:=1;
 					end if;
@@ -1548,7 +1566,7 @@ begin
 							trackwrdat<=x"00ff";
 							bytecount<=26;
 						end if;
-						track_curaddr<=track_curaddr+1;
+						tc_op:=tc_inc;
 						trackwr<='1';
 						swait:=1;
 						fdstate<=fs_gap1;
@@ -1557,7 +1575,7 @@ begin
 					if(trackbusy='0')then
 						if(bytecount>1)then
 							bytecount<=bytecount-1;
-							track_curaddr<=track_curaddr+1;
+							tc_op:=tc_inc;
 							trackwr<='1';
 							swait:=1;
 						else
@@ -1568,7 +1586,7 @@ begin
 								trackwrdat<=x"0000";
 								bytecount<=6;
 							end if;
-							track_curaddr<=track_curaddr+1;
+							tc_op:=tc_inc;
 							trackwr<='1';
 							swait:=1;
 							fdstate<=fs_synci;
@@ -1578,11 +1596,11 @@ begin
 					if(trackbusy='0')then
 						if(bytecount>1)then
 							bytecount<=bytecount-1;
-							track_curaddr<=track_curaddr+1;
+							tc_op:=tc_inc;
 							trackwr<='1';
 							swait:=1;
 						else
-							track_curaddr<=track_curaddr+1;
+							tc_op:=tc_inc;
 							crcclr<='1';
 							if(mfm='1')then
 								trackwrdat<=x"03a1";
@@ -1595,14 +1613,14 @@ begin
 							end if;
 							trackwr<='1';
 							crcwr<='1';
-							ia_b:=cursecthead; ia_o:=x"00000000"; ia_s:=true;
+							ia_k:=ib_cursect; ia_ok:=io_c; ia_oc:="00"&x"00"; ia_s:=true;
 							img_rd<='1';
 							swait:=1;
 						end if;
 					end if;
 				when fs_iam0 =>
 					if(trackbusy='0' and crcbusy='0')then
-						track_curaddr<=track_curaddr+1;
+						tc_op:=tc_inc;
 						trackwrdat<=x"03a1";
 						trackwr<='1';
 						crcwrdat<=x"a1";
@@ -1612,7 +1630,7 @@ begin
 					end if;
 				when fs_iam1 =>
 					if(trackbusy='0' and crcbusy='0')then
-						track_curaddr<=track_curaddr+1;
+						tc_op:=tc_inc;
 						trackwrdat<=x"03a1";
 						trackwr<='1';
 						crcwrdat<=x"a1";
@@ -1622,7 +1640,7 @@ begin
 					end if;
 				when fs_iam2 =>
 					if(trackbusy='0' and crcbusy='0')then
-						track_curaddr<=track_curaddr+1;
+						tc_op:=tc_inc;
 						trackwrdat<=x"02fe";
 						trackwr<='1';
 						crcwrdat<=x"fe";
@@ -1632,7 +1650,7 @@ begin
 					end if;
 				when fs_C =>
 					if(trackbusy='0' and img_busy='0' and crcbusy='0')then
-						track_curaddr<=track_curaddr+1;
+						tc_op:=tc_inc;
 						trackwrdat(15 downto 10)<=(others=>'0');
 						trackwrdat(9 downto 8)<=mfm & '0';
 						trackwrdat(7 downto 0)<=img_rddat;
@@ -1640,12 +1658,12 @@ begin
 						crcwrdat<=img_rddat;
 						crcwr<='1';
 						fdstate<=fs_H;
-						ia_b:=cursecthead; ia_o:=x"00000001"; ia_s:=true;
+						ia_k:=ib_cursect; ia_ok:=io_c; ia_oc:="00"&x"01"; ia_s:=true;
 						swait:=1;
 					end if;
 				when fs_H =>
 					if(trackbusy='0' and img_busy='0' and crcbusy='0')then
-						track_curaddr<=track_curaddr+1;
+						tc_op:=tc_inc;
 						trackwrdat(15 downto 10)<=(others=>'0');
 						trackwrdat(9 downto 8)<=mfm & '0';
 						trackwrdat(7 downto 0)<=img_rddat;
@@ -1653,12 +1671,12 @@ begin
 						crcwrdat<=img_rddat;
 						crcwr<='1';
 						fdstate<=fs_R;
-						ia_b:=cursecthead; ia_o:=x"00000002"; ia_s:=true;
+						ia_k:=ib_cursect; ia_ok:=io_c; ia_oc:="00"&x"02"; ia_s:=true;
 						swait:=1;
 					end if;
 				when fs_R =>
 					if(trackbusy='0' and img_busy='0' and crcbusy='0')then
-						track_curaddr<=track_curaddr+1;
+						tc_op:=tc_inc;
 						trackwrdat(15 downto 10)<=(others=>'0');
 						trackwrdat(9 downto 8)<=mfm & '0';
 						trackwrdat(7 downto 0)<=img_rddat;
@@ -1666,12 +1684,12 @@ begin
 						crcwrdat<=img_rddat;
 						crcwr<='1';
 						fdstate<=fs_N;
-						ia_b:=cursecthead; ia_o:=x"00000003"; ia_s:=true;
+						ia_k:=ib_cursect; ia_ok:=io_c; ia_oc:="00"&x"03"; ia_s:=true;
 						swait:=1;
 					end if;
 				when fs_N =>
 					if(trackbusy='0' and img_busy='0' and crcbusy='0')then
-						track_curaddr<=track_curaddr+1;
+						tc_op:=tc_inc;
 						trackwrdat(15 downto 10)<=(others=>'0');
 						trackwrdat(9 downto 8)<=mfm & '0';
 						trackwrdat(7 downto 0)<=img_rddat;
@@ -1679,13 +1697,13 @@ begin
 						crcwrdat<=img_rddat;
 						crcwr<='1';
 						fdstate<=fs_crci0;
-						ia_b:=cursecthead; ia_o:=x"00000008"; ia_s:=true;
+						ia_k:=ib_cursect; ia_ok:=io_c; ia_oc:="00"&x"08"; ia_s:=true;
 						img_rd<='1';
 						swait:=1;
 					end if;
 				when fs_crci0 =>
 					if(trackbusy='0' and img_busy='0' and crcbusy='0')then
-						track_curaddr<=track_curaddr+1;
+						tc_op:=tc_inc;
 						sectstatus<=img_rddat;
 						trackwrdat(15 downto 10)<=(others=>'0');
 						trackwrdat(9 downto 8)<=mfm & '0';
@@ -1695,14 +1713,14 @@ begin
 							trackwrdat(7 downto 0)<=crcdat(15 downto 8);
 						end if;
 						trackwr<='1';
-						ia_b:=cursecthead; ia_o:=x"00000007"; ia_s:=true;
+						ia_k:=ib_cursect; ia_ok:=io_c; ia_oc:="00"&x"07"; ia_s:=true;
 						fdstate<=fs_crci1;
 						swait:=1;
 					end if;
 				when fs_crci1 =>
 					if(trackbusy='0' and img_busy='0')then
 						deleted<=img_rddat(4);
-						track_curaddr<=track_curaddr+1;
+						tc_op:=tc_inc;
 						trackwrdat(15 downto 10)<=(others=>'0');
 						trackwrdat(9 downto 8)<=mfm & '0';
 						if(sectstatus=x"a0")then
@@ -1711,7 +1729,7 @@ begin
 							trackwrdat(7 downto 0)<=crcdat(7 downto 0);
 						end if;
 						trackwr<='1';
-						ia_b:=cursecthead; ia_o:=x"0000000e"; ia_s:=true;
+						ia_k:=ib_cursect; ia_ok:=io_c; ia_oc:="00"&x"0e"; ia_s:=true;
 						img_rd<='1';
 						fdstate<=fs_ssizel;
 						swait:=1;
@@ -1719,7 +1737,7 @@ begin
 				when fs_ssizel =>
 					if(img_busy='0')then
 						sectlen(7 downto 0)<=img_rddat;
-						ia_b:=cursecthead; ia_o:=x"0000000f"; ia_s:=true;
+						ia_k:=ib_cursect; ia_ok:=io_c; ia_oc:="00"&x"0f"; ia_s:=true;
 						img_rd<='1';
 						fdstate<=fs_ssizeh;
 					end if;
@@ -1728,9 +1746,9 @@ begin
 					--the buffer stores it only after the block move, with the address and data set here
 					if(img_busy='0' and trackbusy='0')then
 						sectlen(15 downto 8)<=img_rddat;
-						ia_b:=cursecthead; ia_o:=x"00000010"; ia_s:=true;
+						ia_k:=ib_cursect; ia_ok:=io_c; ia_oc:="00"&x"10"; ia_s:=true;
 						img_rd<='1';
-						nxtsecthead<=cursecthead+(img_rddat & sectlen(7 downto 0))+x"10";
+						nxtsecthead<=ia24(cursecthead+(img_rddat & sectlen(7 downto 0))+x"10");
 						if(ovlseen='0' and (img_rddat & sectlen(7 downto 0))>=x"1800")then
 							ovlseen<='1';
 						end if;
@@ -1744,7 +1762,7 @@ begin
 								ovlsmall<='1';
 							end if;
 							ovlcopy<='1';
-							ovlimg<=cursecthead+x"10";
+							ovlimg<=ia24(cursecthead+x"10");
 							ovl_we<='1';
 							ovl_wd<='1';
 						end if;
@@ -1757,7 +1775,7 @@ begin
 						else
 							gap3sel<=26;
 						end if;
-						track_curaddr<=track_curaddr+1;
+						tc_op:=tc_inc;
 						if(mfm='1')then
 							bytecount<=22;
 							trackwrdat<=x"024e";
@@ -1771,7 +1789,7 @@ begin
 					end if;
 				when fs_gap2 =>
 					if(trackbusy='0')then
-						track_curaddr<=track_curaddr+1;
+						tc_op:=tc_inc;
 						if(bytecount>1)then
 							bytecount<=bytecount-1;
 						else
@@ -1792,7 +1810,7 @@ begin
 					end if;
 				when fs_syncd =>
 					if(trackbusy='0')then
-						track_curaddr<=track_curaddr+1;
+						tc_op:=tc_inc;
 						if(bytecount>1)then
 							bytecount<=bytecount-1;
 						else
@@ -1818,7 +1836,7 @@ begin
 					end if;
 				when fs_dam0 =>
 					if(trackbusy='0' and crcbusy='0')then
-						track_curaddr<=track_curaddr+1;
+						tc_op:=tc_inc;
 						trackwrdat<=x"03a1";
 						crcwrdat<=x"a1";
 						trackwr<='1';
@@ -1828,7 +1846,7 @@ begin
 					end if;
 				when fs_dam1 =>
 					if(trackbusy='0' and crcbusy='0')then
-						track_curaddr<=track_curaddr+1;
+						tc_op:=tc_inc;
 						trackwrdat<=x"03a1";
 						crcwrdat<=x"a1";
 						trackwr<='1';
@@ -1838,7 +1856,7 @@ begin
 					end if;
 				when fs_dam2 =>
 					if(trackbusy='0' and crcbusy='0')then
-						track_curaddr<=track_curaddr+1;
+						tc_op:=tc_inc;
 						if(deleted='1')then
 							trackwrdat<=x"02f8";
 							crcwrdat<=x"f8";
@@ -1875,13 +1893,13 @@ begin
 						fdstate<=fs_gap3;
 					elsif(ovlcopy='1' and trackbusy='0' and img_busy='0' and bj<fn and (track_curaddr+1)>=bpos)then
 						--the place of the next d88 sector behind the long sector: build it there
-						track_curaddr<=bpos;
+						tc_op:=tc_bpos;
 						bcap<=bcapn;
 						ovlcopy<='0';
-						nxtsecthead<=fh_q;
+						nxtsecthead<=ia24(fh_q);
 						sectcount<=numsect-std_logic_vector(ieee.numeric_std.to_unsigned(fn-bj+1,16));
 						bj<=bj+1;
-						ia_b:=fh_q; ia_o:=x"00000006"; ia_s:=true;
+						ia_k:=ib_fh; ia_ok:=io_c; ia_oc:="00"&x"06"; ia_s:=true;
 						img_rd<='1';
 						swait:=1;
 						fdstate<=fs_nxtsector;
@@ -1906,7 +1924,7 @@ begin
 							end if;
 						end if;
 					elsif(trackbusy='0' and img_busy='0' and crcbusy='0')then
-						track_curaddr<=track_curaddr+1;
+						tc_op:=tc_inc;
 						trackwrdat(15 downto 10)<=(others=>'0');
 						trackwrdat(9 downto 8)<=mfm & '0';
 						trackwrdat(7 downto 0)<=img_rddat;
@@ -1915,7 +1933,7 @@ begin
 						crcwr<='1';
 						if(sectlen>x"0001")then
 							sectlen<=sectlen-1;
-							ia_b:=img_addr; ia_o:=x"00000001"; ia_s:=true;
+							ia_k:=ib_img; ia_ok:=io_c; ia_oc:="00"&x"01"; ia_s:=true;
 							img_rd<='1';
 						else
 							fdstate<=fs_crcd0;
@@ -1928,7 +1946,7 @@ begin
 						swait:=1;
 						fdstate<=fs_ovn0;
 					elsif(trackbusy='0' and crcbusy='0')then
-						track_curaddr<=track_curaddr+1;
+						tc_op:=tc_inc;
 						trackwrdat(15 downto 10)<=(others=>'0');
 						trackwrdat(9 downto 8)<=mfm & '0';
 						if(sectstatus=x"b0")then
@@ -1942,7 +1960,7 @@ begin
 					end if;
 				when fs_crcd1 =>
 					if(trackbusy='0' and crcbusy='0')then
-						track_curaddr<=track_curaddr+1;
+						tc_op:=tc_inc;
 						trackwrdat(15 downto 10)<=(others=>'0');
 						trackwrdat(9 downto 8)<=mfm & '0';
 						if(sectstatus=x"b0")then
@@ -1963,7 +1981,7 @@ begin
 					end if;
 				when fs_gap3 =>
 					if(trackbusy='0')then
-						track_curaddr<=track_curaddr+1;
+						tc_op:=tc_inc;
 						if(bytecount>0)then
 							bytecount<=bytecount-1;
 							if(mfm='1')then
@@ -1983,7 +2001,7 @@ begin
 								fdstate<=fs_gap4;
 								if(ovmode='1' and (track_curaddr+1)<"01100001101010")then
 									--the rest of the track after it is GAP, from the end of the turn at least
-									track_curaddr<="01100001101010";	-- 6250
+									tc_op:=tc_last;	-- 6250
 								elsif((track_fmwords=0 and track_curaddr>tracklen) or (track_fmwords/=0 and ("0" & track_curaddr)+track_fmwords>fdeturn))then	-- with FM words, in time (an FM word takes the time of 2 MFM words) against the turn of FDemu (fdeturn)
 									diskmode(0)<='1';
 									if(img_unit='0')then
@@ -1996,9 +2014,9 @@ begin
 								end if;
 							else
 								if(ovmode='1')then
-									track_curaddr<=csp_q(22 downto 9)-12;	-- the sync before its planned ID
+									tc_op:=tc_csp;	-- the sync before its planned ID
 								end if;
-								ia_b:=nxtsecthead; ia_o:=x"00000006"; ia_s:=true;
+								ia_k:=ib_nxtsect; ia_ok:=io_c; ia_oc:="00"&x"06"; ia_s:=true;
 								img_rd<='1';
 								fdstate<=fs_nxtsector;
 							end if;
@@ -2007,7 +2025,7 @@ begin
 				when fs_gap4 =>
 					if(trackbusy='0')then
 						if(track_curaddr<(diskmode(1) & "1111101000000"))then	-- '0'/'1' & x"1F40" -- D=8032, H=16624
-							track_curaddr<=track_curaddr+1;
+							tc_op:=tc_inc;
 							trackwr<='1';
 						else
 							if(trackno<tracks and trackno<x"a3")then	-- the D88 table has 164 entries (0 to 163)
@@ -2025,7 +2043,7 @@ begin
 				when fs_nxtsector =>
 					if(img_busy='0')then
 						sectcount<=sectcount+1;
-						cursecthead<=nxtsecthead;
+						cursecthead<=ia24(nxtsecthead);
 						mfm<=not img_rddat(6);	-- FM/MFM can be mixed in a track, so reconfigure it here.
 						if(img_rddat(6)='0')then
 							trackwrdat<=x"0200";
@@ -2041,7 +2059,7 @@ begin
 				when fs_ovs0 =>
 					--prescan: read the long sector's data up to the end of the turn as a bit stream
 					if(soff>=ovllen or (ovlstart+soff(13 downto 0))>"01100001101001")then
-						mhead<=nxtsecthead;
+						mhead<=ia24(nxtsecthead);
 						mj<=0;
 						mk<=0;
 						fn<=conv_integer(numsect-sectcount-1);
@@ -2051,7 +2069,7 @@ begin
 						ovlbad<='0';
 						fdstate<=fs_ovm0;
 					else
-						ia_b:=ovlimg; ia_o:=(x"0000"&soff); ia_s:=true;
+						ia_k:=ib_ovl; ia_ok:=io_s; ia_s:=true;
 						img_rd<='1';
 						swait:=1;
 						fdstate<=fs_ovs1;
@@ -2084,43 +2102,43 @@ begin
 						fdstate<=fs_ovi0;
 					else
 						fh_wa<=std_logic_vector(ieee.numeric_std.to_unsigned(mj mod 64,6));
-						fh_wd<=mhead;
+						fh_wd<=ia24(mhead);
 						fh_we<='1';
-						ia_b:=mhead; ia_o:=x"00000000"; ia_s:=true;
+						ia_k:=ib_mhead; ia_ok:=io_c; ia_oc:="00"&x"00"; ia_s:=true;
 						img_rd<='1';
 						swait:=1;
 						fdstate<=fs_ovm1;
 					end if;
 				when fs_ovm1 =>
 					if(img_busy='0')then
-						mchrn(31 downto 24)<=img_rddat; ia_b:=mhead; ia_o:=x"00000001"; ia_s:=true; img_rd<='1'; swait:=1; fdstate<=fs_ovm2;
+						mchrn(31 downto 24)<=img_rddat; ia_k:=ib_mhead; ia_ok:=io_c; ia_oc:="00"&x"01"; ia_s:=true; img_rd<='1'; swait:=1; fdstate<=fs_ovm2;
 					end if;
 				when fs_ovm2 =>
 					if(img_busy='0')then
-						mchrn(23 downto 16)<=img_rddat; ia_b:=mhead; ia_o:=x"00000002"; ia_s:=true; img_rd<='1'; swait:=1; fdstate<=fs_ovm3;
+						mchrn(23 downto 16)<=img_rddat; ia_k:=ib_mhead; ia_ok:=io_c; ia_oc:="00"&x"02"; ia_s:=true; img_rd<='1'; swait:=1; fdstate<=fs_ovm3;
 					end if;
 				when fs_ovm3 =>
 					if(img_busy='0')then
-						mchrn(15 downto 8)<=img_rddat; ia_b:=mhead; ia_o:=x"00000003"; ia_s:=true; img_rd<='1'; swait:=1; fdstate<=fs_ovm4;
+						mchrn(15 downto 8)<=img_rddat; ia_k:=ib_mhead; ia_ok:=io_c; ia_oc:="00"&x"03"; ia_s:=true; img_rd<='1'; swait:=1; fdstate<=fs_ovm4;
 					end if;
 				when fs_ovm4 =>
 					if(img_busy='0')then
-						mchrn(7 downto 0)<=img_rddat; ia_b:=mhead; ia_o:=x"0000000e"; ia_s:=true; img_rd<='1'; swait:=1; fdstate<=fs_ovm5;
+						mchrn(7 downto 0)<=img_rddat; ia_k:=ib_mhead; ia_ok:=io_c; ia_oc:="00"&x"0e"; ia_s:=true; img_rd<='1'; swait:=1; fdstate<=fs_ovm5;
 					end if;
 				when fs_ovm5 =>
 					if(img_busy='0')then
-						mlen<=img_rddat; ia_b:=mhead; ia_o:=x"0000000f"; ia_s:=true; img_rd<='1'; swait:=1; fdstate<=fs_ovm6;
+						mlen16(7 downto 0)<=img_rddat; ia_k:=ib_mhead; ia_ok:=io_c; ia_oc:="00"&x"0f"; ia_s:=true; img_rd<='1'; swait:=1; fdstate<=fs_ovm6;
 					end if;
 				when fs_ovm6 =>
 					if(img_busy='0')then
-						mhead<=mhead+(img_rddat & mlen)+x"10";
-						mlen16<=img_rddat & mlen;
-						ia_b:=mhead; ia_o:=x"00000008"; ia_s:=true; img_rd<='1'; swait:=1;
+						mhead<=ia24(mhead+(img_rddat & mlen16(7 downto 0))+x"10");
+						mlen16(15 downto 8)<=img_rddat;
+						ia_k:=ib_mhead; ia_ok:=io_c; ia_oc:="00"&x"08"; ia_s:=true; img_rd<='1'; swait:=1;
 						fdstate<=fs_ovm6s;
 					end if;
 				when fs_ovm6s =>
 					if(img_busy='0')then
-						mst<=img_rddat;
+						if(img_rddat=x"b0")then mstb0<='1'; else mstb0<='0'; end if;
 						t_ra<=std_logic_vector(ieee.numeric_std.to_unsigned(mk mod 32,5));
 						mq<=mk;
 						swait:=1;
@@ -2136,7 +2154,7 @@ begin
 						if(pgood='1' and ("000" & t_q(13 downto 0))<pend)then
 							ovlbad<='1';
 						end if;
-						if(mst=x"b0")then
+						if(mstb0='1')then
 							pgood<='0';
 						else
 							pgood<='1';
@@ -2170,7 +2188,7 @@ begin
 						ovl_wd<=ovlkeep or (not ovlsmall) or fany;
 						ovlkeep<=ovlkeep or (not ovlsmall) or fany;
 						ovlcopy<='0';
-						ia_b:=ovlimg; ia_o:=x"00000000"; ia_s:=true;
+						ia_k:=ib_ovl; ia_ok:=io_c; ia_oc:="00"&x"00"; ia_s:=true;
 						img_rd<='1';
 						sectlen<=ovllen;
 						swait:=1;
@@ -2184,12 +2202,12 @@ begin
 					end if;
 				when fs_ovi1s =>
 					prevok<=fp_q(14);
-					prevpos<=fp_q(13 downto 0);
+					ilopos<=fp_q(13 downto 0);
 					fp_ra<="000001";
 					swait:=1;
 					fdstate<=fs_ovi1;
 				when fs_ovi1 =>
-					--fp_q is the entry ilo+1, prevok/prevpos the entry ilo
+					--fp_q is the entry ilo+1, prevok/ilopos the entry ilo
 					if((ilo+1)>=fn)then
 						ilo<=64;
 						ihi<=0;
@@ -2197,11 +2215,11 @@ begin
 						swait:=1;
 						fdstate<=fs_ovi2;
 					else
-						if(prevok='1' and fp_q(14)='1' and (fp_q(13 downto 0)-prevpos)<minstep)then
-							minstep<=fp_q(13 downto 0)-prevpos;
+						if(prevok='1' and fp_q(14)='1' and (fp_q(13 downto 0)-ilopos)<minstep)then
+							minstep<=fp_q(13 downto 0)-ilopos;
 						end if;
 						prevok<=fp_q(14);
-						prevpos<=fp_q(13 downto 0);
+						ilopos<=fp_q(13 downto 0);
 						ilo<=ilo+1;
 						fp_ra<=std_logic_vector(ieee.numeric_std.to_unsigned((ilo+2) mod 64,6));
 						swait:=1;
@@ -2223,15 +2241,14 @@ begin
 						fp_ra<=std_logic_vector(ieee.numeric_std.to_unsigned((ihi+1) mod 64,6));
 						swait:=1;
 					else
-						ifill<=std_logic_vector(ieee.numeric_std.to_unsigned(ihi,14));
-						inum<=std_logic_vector(ieee.numeric_std.to_unsigned(ihi,14));
+						inum<=std_logic_vector(ieee.numeric_std.to_unsigned(ihi,7));	-- ifill is set in fs_ovi3 before fs_ovi4 reads it
 						fdstate<=fs_ovi3;
 					end if;
 				when fs_ovi3 =>
 					--look for the next found one (fp_q is the entry inum)
 					if(conv_integer(inum)>=fn)then
 						iq<=minstep;
-						ovacc<=("00000000000000" & ilopos)+minstep;
+						ovacc<=("0000000" & ilopos)+minstep;
 						fp_ra<=std_logic_vector(ieee.numeric_std.to_unsigned(ihi mod 64,6));
 						swait:=1;
 						fdstate<=fs_ovi5;
@@ -2239,7 +2256,7 @@ begin
 						--step = (fpos(next) - ilopos) / (next - ilo)
 						iq<=(others=>'0');
 						ifill<=fp_q(13 downto 0)-ilopos;
-						inum<=inum-std_logic_vector(ieee.numeric_std.to_unsigned(ilo,14));
+						inum<=inum-std_logic_vector(ieee.numeric_std.to_unsigned(ilo,7));
 						fdstate<=fs_ovi4;
 					else
 						inum<=inum+1;
@@ -2253,7 +2270,7 @@ begin
 						if(iq<minstep)then
 							minstep<=iq;
 						end if;
-						ovacc<=("00000000000000" & ilopos)+iq;
+						ovacc<=("0000000" & ilopos)+iq;
 						fp_ra<=std_logic_vector(ieee.numeric_std.to_unsigned(ihi mod 64,6));
 						swait:=1;
 						fdstate<=fs_ovi5;
@@ -2263,7 +2280,7 @@ begin
 					if(ihi>=fn or fp_q(14)='1')then
 						fdstate<=fs_ovi2;
 					else
-						if(ovacc<std_logic_vector(ieee.numeric_std.to_unsigned(6250,28)) and iq/="11111111111111")then
+						if(ovacc<std_logic_vector(ieee.numeric_std.to_unsigned(6250,21)) and iq/="11111111111111")then
 							fp_wa<=std_logic_vector(ieee.numeric_std.to_unsigned(ihi mod 64,6));
 							fp_wd<='1' & ovacc(13 downto 0);
 							fp_we<='1';
@@ -2307,7 +2324,7 @@ begin
 					if(img_busy='0')then
 						ovlcopy<='1';
 						mfm<='1';	-- the sector built behind it may have been FM
-						ia_b:=ovlimg; ia_o:=(x"0000"&"00"&(track_curaddr+1-ovlstart)); ia_s:=true;
+						ia_k:=ib_ovl; ia_ok:=io_trk; ia_s:=true;
 						img_rd<='1';
 						sectlen<=x"7FFF";
 						fh_ra<=std_logic_vector(ieee.numeric_std.to_unsigned(bj mod 64,6));	-- the header of the sector built next
@@ -2316,96 +2333,96 @@ begin
 					end if;
 				when fs_pl0 =>
 					--plan the track: read the headers of all its sectors into the tables
-					pj<=0;
+					mj<=0;
 					pn<=conv_integer(numsect(6 downto 0));
-					phead<=cursecthead;
-					ctn<=0;
+					mhead<=ia24(cursecthead);
+					tn<=0;
 					pany<='0';
 					fdstate<=fs_plh0;
 				when fs_plh0 =>
-					if(pj>=pn)then
-						pj<=0;
+					if(mj>=pn)then
+						mj<=0;
 						pnxt<=x"009e";	-- 158: the ID of the first sector
 						plast<=(others=>'0');
 						fdstate<=fs_plf0;
 					else
-						ia_b:=phead; ia_o:=x"00000000"; ia_s:=true;
+						ia_k:=ib_mhead; ia_ok:=io_c; ia_oc:="00"&x"00"; ia_s:=true;
 						img_rd<='1';
 						swait:=1;
 						fdstate<=fs_plh1;
 					end if;
 				when fs_plh1 =>
 					if(img_busy='0')then
-						pchrn(31 downto 24)<=img_rddat; ia_b:=phead; ia_o:=x"00000001"; ia_s:=true; img_rd<='1'; swait:=1; fdstate<=fs_plh2;
+						mchrn(31 downto 24)<=img_rddat; ia_k:=ib_mhead; ia_ok:=io_c; ia_oc:="00"&x"01"; ia_s:=true; img_rd<='1'; swait:=1; fdstate<=fs_plh2;
 					end if;
 				when fs_plh2 =>
 					if(img_busy='0')then
-						pchrn(23 downto 16)<=img_rddat; ia_b:=phead; ia_o:=x"00000002"; ia_s:=true; img_rd<='1'; swait:=1; fdstate<=fs_plh3;
+						mchrn(23 downto 16)<=img_rddat; ia_k:=ib_mhead; ia_ok:=io_c; ia_oc:="00"&x"02"; ia_s:=true; img_rd<='1'; swait:=1; fdstate<=fs_plh3;
 					end if;
 				when fs_plh3 =>
 					if(img_busy='0')then
-						pchrn(15 downto 8)<=img_rddat; ia_b:=phead; ia_o:=x"00000003"; ia_s:=true; img_rd<='1'; swait:=1; fdstate<=fs_plh4;
+						mchrn(15 downto 8)<=img_rddat; ia_k:=ib_mhead; ia_ok:=io_c; ia_oc:="00"&x"03"; ia_s:=true; img_rd<='1'; swait:=1; fdstate<=fs_plh4;
 					end if;
 				when fs_plh4 =>
 					if(img_busy='0')then
-						pchrn(7 downto 0)<=img_rddat; ia_b:=phead; ia_o:=x"00000008"; ia_s:=true; img_rd<='1'; swait:=1; fdstate<=fs_plh5;
+						mchrn(7 downto 0)<=img_rddat; ia_k:=ib_mhead; ia_ok:=io_c; ia_oc:="00"&x"08"; ia_s:=true; img_rd<='1'; swait:=1; fdstate<=fs_plh5;
 					end if;
 				when fs_plh5 =>
 					if(img_busy='0')then
-						pst<=img_rddat; ia_b:=phead; ia_o:=x"0000000e"; ia_s:=true; img_rd<='1'; swait:=1; fdstate<=fs_plh6;
+						pst<=img_rddat; ia_k:=ib_mhead; ia_ok:=io_c; ia_oc:="00"&x"0e"; ia_s:=true; img_rd<='1'; swait:=1; fdstate<=fs_plh6;
 					end if;
 				when fs_plh6 =>
 					if(img_busy='0')then
-						plen(7 downto 0)<=img_rddat; ia_b:=phead; ia_o:=x"0000000f"; ia_s:=true; img_rd<='1'; swait:=1; fdstate<=fs_plh7;
+						mlen16(7 downto 0)<=img_rddat; ia_k:=ib_mhead; ia_ok:=io_c; ia_oc:="00"&x"0f"; ia_s:=true; img_rd<='1'; swait:=1; fdstate<=fs_plh7;
 					end if;
 				when fs_plh7 =>
 					if(img_busy='0')then
-						csi_wa<=std_logic_vector(ieee.numeric_std.to_unsigned(pj mod 64,6));
-						csi_wd<=pchrn & img_rddat & plen(7 downto 0) & pst;
+						csi_wa<=std_logic_vector(ieee.numeric_std.to_unsigned(mj mod 64,6));
+						csi_wd<=mchrn & img_rddat & mlen16(7 downto 0) & pst;
 						csi_we<='1';
-						cfh_wa<=std_logic_vector(ieee.numeric_std.to_unsigned(pj mod 64,6));
-						cfh_wd<=phead;
+						cfh_wa<=std_logic_vector(ieee.numeric_std.to_unsigned(mj mod 64,6));
+						cfh_wd<=ia24(mhead);
 						cfh_we<='1';
-						phead<=phead+(img_rddat & plen(7 downto 0))+x"10";
-						pj<=pj+1;
+						mhead<=ia24(mhead+(img_rddat & mlen16(7 downto 0))+x"10");
+						mj<=mj+1;
 						fdstate<=fs_plh0;
 					end if;
 				when fs_plf0 =>
 					--place the sectors in d88 order
-					if(pj>=pn)then
+					if(mj>=pn)then
 						fdstate<=fs_plend;
 					else
-						csi_ra<=std_logic_vector(ieee.numeric_std.to_unsigned(pj mod 64,6));
-						cfh_ra<=std_logic_vector(ieee.numeric_std.to_unsigned(pj mod 64,6));
+						csi_ra<=std_logic_vector(ieee.numeric_std.to_unsigned(mj mod 64,6));
+						cfh_ra<=std_logic_vector(ieee.numeric_std.to_unsigned(mj mod 64,6));
 						swait:=1;
 						fdstate<=fs_plf1;
 					end if;
 				when fs_plf1 =>
-					pchrn<=csi_q(55 downto 24);
-					plen<=csi_q(23 downto 8);
+					mchrn<=csi_q(55 downto 24);
+					mlen16<=csi_q(23 downto 8);
 					pst<=csi_q(7 downto 0);
-					phead<=cfh_q;
+					mhead<=ia24(cfh_q);
 					pset<='0';
 					pfound<='0';
 					ppar<=(others=>'0');
-					pk<=0;
+					mk<=0;
 					ct_ra<=(others=>'0');
 					swait:=1;
 					fdstate<=fs_plf2;
 				when fs_plf2 =>
 					--rule 1: its ID is recorded in the data of a sector before it: the nearest such place after the ID of the
 					--sector before (as in #146, marks passed over are not used)
-					if(pk>=ctn)then
+					if(mk>=tn)then
 						fdstate<=fs_plf3;
-					elsif(ct_q(31 downto 0)=pchrn)then
+					elsif(ct_q(31 downto 0)=mchrn)then
 						mpar<=ct_q(51 downto 46);
 						mrel<=ct_q(45 downto 32);
 						csp_ra<=ct_q(51 downto 46);
 						swait:=1;
 						fdstate<=fs_plf2b;
 					else
-						pk<=pk+1;
-						ct_ra<=std_logic_vector(ieee.numeric_std.to_unsigned((pk+1) mod 64,6));
+						mk<=mk+1;
+						ct_ra<=std_logic_vector(ieee.numeric_std.to_unsigned((mk+1) mod 64,6));
 						swait:=1;
 					end if;
 				when fs_plf2b =>
@@ -2416,8 +2433,8 @@ begin
 						ppar<=mpar;
 						ppos<=vpos;
 					end if;
-					pk<=pk+1;
-					ct_ra<=std_logic_vector(ieee.numeric_std.to_unsigned((pk+1) mod 64,6));
+					mk<=mk+1;
+					ct_ra<=std_logic_vector(ieee.numeric_std.to_unsigned((mk+1) mod 64,6));
 					swait:=1;
 					fdstate<=fs_plf2;
 				when fs_plf3 =>
@@ -2428,64 +2445,64 @@ begin
 					end if;
 					--a sector with a data CRC error, or one the d88 records as good, may hold the marks of sectors written over it: scan its data
 					if(pst=x"b0" or pst=x"00")then
-						ptstart<=ctn;
-						csoff<=(others=>'0');
-						csr<=(others=>'0');
+						ptstart<=tn;
+						soff<=(others=>'0');
+						sr<=(others=>'0');
 						fdstate<=fs_pls0;
 					else
 						fdstate<=fs_plf8;
 					end if;
 				when fs_pls0 =>
 					--scan its data
-					if(csoff>=plen)then
+					if(soff>=mlen16)then
 						fdstate<=fs_plf6;
 					else
-						ia_b:=phead; ia_o:=x"00000010"+(x"0000"&csoff); ia_s:=true;
+						ia_k:=ib_mhead; ia_ok:=io_s10; ia_s:=true;
 						img_rd<='1';
 						swait:=1;
 						fdstate<=fs_pls1;
 					end if;
 				when fs_pls1 =>
 					if(img_busy='0')then
-						csb:=csr & img_rddat;
-						if(csoff>=x"0008" and ctn<64 and csb(63 downto 32)=x"A1A1A1FE")then
+						csb:=sr(55 downto 0) & img_rddat;
+						if(soff>=x"0008" and tn<64 and csb(63 downto 32)=x"A1A1A1FE")then
 							--A1 A1 A1 FE C H R N ends with this byte (on the byte boundaries of the data only)
-							ct_wa<=std_logic_vector(ieee.numeric_std.to_unsigned(ctn mod 64,6));
-							ct_wd<=std_logic_vector(ieee.numeric_std.to_unsigned(pj mod 64,6)) & (csoff(13 downto 0)-7) & csb(31 downto 0);
+							ct_wa<=std_logic_vector(ieee.numeric_std.to_unsigned(tn mod 64,6));
+							ct_wd<=std_logic_vector(ieee.numeric_std.to_unsigned(mj mod 64,6)) & (soff(13 downto 0)-7) & csb(31 downto 0);
 							ct_we<='1';
-							ctn<=ctn+1;
+							tn<=tn+1;
 						end if;
-						csr<=csb(55 downto 0);
-						csoff<=csoff+1;
+						sr(55 downto 0)<=csb(55 downto 0);
+						soff<=soff+1;
 						fdstate<=fs_pls0;
 					end if;
 				when fs_plf6 =>
 					if(pset='1')then
 						fdstate<=fs_plf8;
 					else
-						pi<=0;
+						mq<=0;
 						fdstate<=fs_plr0;
 					end if;
 				when fs_plr0 =>
 					--rule 2: its own data holds the ID of a sector before it, one turn on
-					if(pi>=pj)then
+					if(mq>=mj)then
 						fdstate<=fs_plf8;
 					else
-						csi_ra<=std_logic_vector(ieee.numeric_std.to_unsigned(pi mod 64,6));
-						csp_ra<=std_logic_vector(ieee.numeric_std.to_unsigned(pi mod 64,6));
+						csi_ra<=std_logic_vector(ieee.numeric_std.to_unsigned(mq mod 64,6));
+						csp_ra<=std_logic_vector(ieee.numeric_std.to_unsigned(mq mod 64,6));
 						swait:=1;
 						fdstate<=fs_plr1;
 					end if;
 				when fs_plr1 =>
 					ichrn<=csi_q(55 downto 24);
 					ipos<="00" & csp_q(22 downto 9);
-					pk<=ptstart;
+					mk<=ptstart;
 					ct_ra<=std_logic_vector(ieee.numeric_std.to_unsigned(ptstart mod 64,6));
 					swait:=1;
 					fdstate<=fs_plr2;
 				when fs_plr2 =>
-					if(pk>=ctn)then
-						pi<=pi+1;
+					if(mk>=tn)then
+						mq<=mq+1;
 						fdstate<=fs_plr0;
 					elsif(ct_q(31 downto 0)=ichrn)then
 						--its data starts a turn before that ID less the place of the mark; not before the sector before it,
@@ -2500,8 +2517,8 @@ begin
 						end if;
 						fdstate<=fs_plf8;
 					else
-						pk<=pk+1;
-						ct_ra<=std_logic_vector(ieee.numeric_std.to_unsigned((pk+1) mod 64,6));
+						mk<=mk+1;
+						ct_ra<=std_logic_vector(ieee.numeric_std.to_unsigned((mk+1) mod 64,6));
 						swait:=1;
 					end if;
 				when fs_plf8 =>
@@ -2509,7 +2526,7 @@ begin
 					if(pset='1')then
 						vpos:=ppos;
 						vhow:=phow;
-					elsif(pj=0)then
+					elsif(mj=0)then
 						vpos:=x"009e";
 						vhow:="00";
 					else
@@ -2520,12 +2537,12 @@ begin
 						--past the end of the buffer: kept at 8040, so that the positions do not wrap and nothing of it is written below 8000
 						vpos:=x"1F68";
 					end if;
-					csp_wa<=std_logic_vector(ieee.numeric_std.to_unsigned(pj mod 64,6));
+					csp_wa<=std_logic_vector(ieee.numeric_std.to_unsigned(mj mod 64,6));
 					csp_wd<=vpos(13 downto 0) & pfound & ppar & vhow;
 					csp_we<='1';
-					pnxt<=vpos+efflen(plen)+x"0058";	-- 48 to the data, its CRC, GAP3 26 and the sync
+					pnxt<=vpos+efflen(mlen16)+x"0058";	-- 48 to the data, its CRC, GAP3 26 and the sync
 					plast<=vpos;
-					pj<=pj+1;
+					mj<=mj+1;
 					fdstate<=fs_plf0;
 				when fs_plend =>
 					csp_ra<=(others=>'0');
@@ -2534,7 +2551,7 @@ begin
 						ovmode<='1';
 						ovl_we<='1';
 						ovl_wd<='1';
-						track_curaddr<=(others=>'0');
+						tc_op:=tc_zero;
 						trackwrdat<=x"024e";
 						trackwr<='1';
 						swait:=1;
@@ -2546,11 +2563,11 @@ begin
 					--the track starts as GAP; the sectors are written over it, each at its place
 					if(trackbusy='0')then
 						if(track_curaddr<"01111101011111")then	-- 8031
-							track_curaddr<=track_curaddr+1;
+							tc_op:=tc_inc;
 							trackwr<='1';
 							swait:=1;
 						else
-							track_curaddr<=(others=>'0');
+							tc_op:=tc_zero;
 							bytecount<=80;
 							fdstate<=fs_gap0;
 						end if;
@@ -2560,7 +2577,7 @@ begin
 						if(trackno<tracks)then
 							ovl_we<='1';
 							ovl_wd<='0';
-							track_curaddr<=(others=>'0');
+							tc_op:=tc_zero;
 							trackwrdat<=x"024e";	-- unformatted: MFM, as above
 							trackwr<='1';
 							fdstate<=fs_gap4;
@@ -2584,19 +2601,14 @@ begin
 				when fs_svsize =>
 					scanlim<=tracklen;
 					scan_fmwords<=(others=>'0');
-					disksize<=(haddr+x"000001ff") and x"fffffe00";
+					disksize<=ia24((haddr+x"000001ff") and x"fffffe00");
 					disksize0<=haddr;
-					if(emustate=es_fsave0)then
-						curfsize<=fsize0;
-						if(fsize0>=x"00000200" and fsize0<=((haddr+x"000001ff") and x"fffffe00"))then relok<='1'; else relok<='0'; end if;
-					else
-						curfsize<=fsize1;
-						if(fsize1>=x"00000200" and fsize1<=((haddr+x"000001ff") and x"fffffe00"))then relok<='1'; else relok<='0'; end if;
-					end if;
+					curfsize<=svfsize;
+					if(svfsize>=x"00000200" and svfsize<=((haddr+x"000001ff") and x"fffffe00"))then relok<='1'; else relok<='0'; end if;
 					sizechg<='0';
 					phdone<='0';
 					tbladdr<=x"08";
-					track_curaddr<=(others=>'0');
+					tc_op:=tc_zero;
 					trackrd<='1';
 					ambuf0:=(others=>'0');
 					ambuf1:=(others=>'0');
@@ -2631,14 +2643,14 @@ begin
 							if(trackrddat(9)='0')then
 								scan_fmwords<=scan_fmwords+1;
 							end if;
-							track_curaddr<=track_curaddr+1;
+							tc_op:=tc_inc;
 							trackrd<='1';
 							swait:=2;
 						else
-							track_curaddr<=(others=>'0');
+							tc_op:=tc_zero;
 							numsect<=sectcount;
 							sectcount<=(others=>'0');
-							cursecthead<=haddr;
+							cursecthead<=ia24(haddr);
 							if(trackwrote='0' or ovl_q='1' or sectcount=x"0000")then
 								fdstate<=fs_savenexttrack;
 							elsif(haddr=x"00000000")then	-- formatted a track the image did not have
@@ -2689,8 +2701,8 @@ begin
 						swait:=2;
 						fdstate<=fs_phscan;
 					else
-						cursecthead<=disksize;
-						disksize<=(disksize+newlen+x"000001ff") and x"fffffe00";
+						cursecthead<=ia24(disksize);
+						disksize<=ia24((disksize+newlen+x"000001ff") and x"fffffe00");
 						sizechg<='1';
 						wbyte<=0;
 						fdstate<=fs_relocw;
@@ -2705,7 +2717,7 @@ begin
 					end if;
 				when fs_phclrw =>
 					if(img_busy='0')then
-						ia_b:=(x"00000"&"00"&allotidx&"00"); ia_o:=x"00000020"+wbyte; ia_s:=true;
+						ia_k:=ib_allot; ia_ok:=io_wb20; ia_s:=true;
 						img_wrdat<=x"00";
 						img_wr<='1';
 						swait:=2;
@@ -2727,10 +2739,10 @@ begin
 				when fs_relocw =>		-- the new disk size first, then the table entry
 					if(img_busy='0')then
 						if(wbyte<4)then
-							ia_b:=x"00000000"; ia_o:=x"0000001c"+wbyte; ia_s:=true;
+							ia_k:=ib_zero; ia_ok:=io_wb1c; ia_s:=true;
 							img_wrdat<=byteof(disksize,wbyte);
 						else
-							ia_b:=(x"00000"&"00"&trackno&"00"); ia_o:=x"00000020"+(wbyte-4); ia_s:=true;
+							ia_k:=ib_track; ia_ok:=io_wbm4; ia_s:=true;
 							img_wrdat<=byteof(cursecthead,wbyte-4);
 						end if;
 						img_wr<='1';
@@ -2746,7 +2758,7 @@ begin
 					ambuf1:=(others=>'0');
 					ambuf2:=(others=>'0');
 					ambuf3:=(others=>'0');
-					track_curaddr<=(others=>'0');
+					tc_op:=tc_zero;
 					trackrd<='1';
 					swait:=2;
 					fdstate<=fs_scaniam;
@@ -2766,7 +2778,7 @@ begin
 							crcwr<='1';
 							fdstate<=fs_stC;
 						end if;
-						track_curaddr<=track_curaddr+1;
+						tc_op:=tc_inc;
 						trackrd<='1';
 						swait:=2;
 					end if;
@@ -2790,43 +2802,43 @@ begin
 					end if;
 				when fs_stC =>
 					if(trackbusy='0' and img_busy='0' and crcbusy='0')then
-						ia_b:=cursecthead; ia_o:=x"00000000"; ia_s:=true;
+						ia_k:=ib_cursect; ia_ok:=io_c; ia_oc:="00"&x"00"; ia_s:=true;
 						img_wrdat<=trackrddat(7 downto 0);
 						img_wr<='1';
 						crcwrdat<=trackrddat(7 downto 0);
 						crcwr<='1';
-						track_curaddr<=track_curaddr+1;
+						tc_op:=tc_inc;
 						trackrd<='1';
 						swait:=2;
 						fdstate<=fs_stH;
 					end if;
 				when fs_stH =>
 					if(trackbusy='0' and img_busy='0' and crcbusy='0')then
-						ia_b:=cursecthead; ia_o:=x"00000001"; ia_s:=true;
+						ia_k:=ib_cursect; ia_ok:=io_c; ia_oc:="00"&x"01"; ia_s:=true;
 						img_wrdat<=trackrddat(7 downto 0);
 						img_wr<='1';
 						crcwrdat<=trackrddat(7 downto 0);
 						crcwr<='1';
-						track_curaddr<=track_curaddr+1;
+						tc_op:=tc_inc;
 						trackrd<='1';
 						swait:=2;
 						fdstate<=fs_stR;
 					end if;
 				when fs_stR =>
 					if(trackbusy='0' and img_busy='0' and crcbusy='0')then
-						ia_b:=cursecthead; ia_o:=x"00000002"; ia_s:=true;
+						ia_k:=ib_cursect; ia_ok:=io_c; ia_oc:="00"&x"02"; ia_s:=true;
 						img_wrdat<=trackrddat(7 downto 0);
 						img_wr<='1';
 						crcwrdat<=trackrddat(7 downto 0);
 						crcwr<='1';
-						track_curaddr<=track_curaddr+1;
+						tc_op:=tc_inc;
 						trackrd<='1';
 						swait:=2;
 						fdstate<=fs_stN;
 					end if;
 				when fs_stN =>
 					if(trackbusy='0' and img_busy='0' and crcbusy='0')then
-						ia_b:=cursecthead; ia_o:=x"00000003"; ia_s:=true;
+						ia_k:=ib_cursect; ia_ok:=io_c; ia_oc:="00"&x"03"; ia_s:=true;
 						img_wrdat<=trackrddat(7 downto 0);
 						img_wr<='1';
 						crcwrdat<=trackrddat(7 downto 0);
@@ -2851,7 +2863,7 @@ begin
 						when others =>
 							sectlen<=x"0001";
 						end case;
-						track_curaddr<=track_curaddr+1;
+						tc_op:=tc_inc;
 						trackrd<='1';
 						swait:=2;
 						fdstate<=fs_chkicrch;
@@ -2863,10 +2875,10 @@ begin
 						else
 							sectstatus<=x"00";
 						end if;
-						ia_b:=cursecthead; ia_o:=x"00000004"; ia_s:=true;
+						ia_k:=ib_cursect; ia_ok:=io_c; ia_oc:="00"&x"04"; ia_s:=true;
 						img_wrdat<=numsect(7 downto 0);
 						img_wr<='1';
-						track_curaddr<=track_curaddr+1;
+						tc_op:=tc_inc;
 						trackrd<='1';
 						swait:=2;
 						fdstate<=fs_chkicrcl;
@@ -2876,17 +2888,17 @@ begin
 						if(trackrddat(7 downto 0)/=crcdat(7 downto 0))then
 							sectstatus<=x"a0";
 						end if;
-						ia_b:=cursecthead; ia_o:=x"00000005"; ia_s:=true;
+						ia_k:=ib_cursect; ia_ok:=io_c; ia_oc:="00"&x"05"; ia_s:=true;
 						img_wrdat<=numsect(15 downto 8);
 						img_wr<='1';
-						track_curaddr<=track_curaddr+1;
+						tc_op:=tc_inc;
 						trackrd<='1';
 						swait:=2;
 						fdstate<=fs_stmod;
 					end if;
 				when fs_stmod =>
 					if(img_busy='0')then
-						ia_b:=cursecthead; ia_o:=x"00000006"; ia_s:=true;
+						ia_k:=ib_cursect; ia_ok:=io_c; ia_oc:="00"&x"06"; ia_s:=true;
 						if(trackrddat(9)='1')then
 							img_wrdat<=x"00";
 						else
@@ -2898,7 +2910,7 @@ begin
 					end if;
 				when fs_stsectsizel =>
 					if(img_busy='0')then
-						ia_b:=cursecthead; ia_o:=x"0000000e"; ia_s:=true;
+						ia_k:=ib_cursect; ia_ok:=io_c; ia_oc:="00"&x"0e"; ia_s:=true;
 						img_wrdat<=sectlen(7 downto 0);
 						img_wr<='1';
 						swait:=2;
@@ -2906,7 +2918,7 @@ begin
 					end if;
 				when fs_stsectsizeh =>
 					if(img_busy='0')then
-						ia_b:=cursecthead; ia_o:=x"0000000f"; ia_s:=true;
+						ia_k:=ib_cursect; ia_ok:=io_c; ia_oc:="00"&x"0f"; ia_s:=true;
 						img_wrdat<=sectlen(15 downto 8);
 						img_wr<='1';
 						swait:=2;
@@ -2945,7 +2957,7 @@ begin
 							crcwrdat<=x"fb";
 							crcwr<='1';
 						end if;
-						track_curaddr<=track_curaddr+1;
+						tc_op:=tc_inc;
 						trackrd<='1';
 						swait:=2;
 					end if;
@@ -2974,14 +2986,14 @@ begin
 				when fs_stdat =>
 					if(trackbusy='0' and img_busy='0' and crcbusy='0')then
 						if(sectlen>x"0000")then
-							ia_b:=img_addr; ia_o:=x"00000001"; ia_s:=true;
+							ia_k:=ib_img; ia_ok:=io_c; ia_oc:="00"&x"01"; ia_s:=true;
 							img_wrdat<=trackrddat(7 downto 0);
 							img_wr<='1';
 							crcwrdat<=trackrddat(7 downto 0);
 							crcwr<='1';
 							sectlen<=sectlen-1;
 						else
-							nxtsecthead<=img_addr+1;
+							nxtsecthead<=ia24(img_addr+1);
 							if(deleted='1')then
 								sectstatus<=x"10";
 							elsif(trackrddat(7 downto 0)/=crcdat(15 downto 8))then
@@ -2989,7 +3001,7 @@ begin
 							end if;
 							fdstate<=fs_chkdatcrc;
 						end if;
-						track_curaddr<=track_curaddr+1;
+						tc_op:=tc_inc;
 						trackrd<='1';
 					end if;
 				when fs_chkdatcrc =>
@@ -2997,7 +3009,7 @@ begin
 						if(trackrddat(7 downto 0)/=crcdat(7 downto 0))then
 							sectstatus<=x"b0";
 						end if;
-						ia_b:=cursecthead; ia_o:=x"00000007"; ia_s:=true;
+						ia_k:=ib_cursect; ia_ok:=io_c; ia_oc:="00"&x"07"; ia_s:=true;
 						if(deleted='1')then
 							img_wrdat<=x"10";
 						else
@@ -3009,13 +3021,13 @@ begin
 					end if;
 				when fs_ststatus =>
 					if(img_busy='0')then
-						ia_b:=cursecthead; ia_o:=x"00000008"; ia_s:=true;
+						ia_k:=ib_cursect; ia_ok:=io_c; ia_oc:="00"&x"08"; ia_s:=true;
 						img_wrdat<=sectstatus;
 						img_wr<='1';
 						
 						if((sectcount+1)<numsect)then
 							sectcount<=sectcount+1;
-							cursecthead<=nxtsecthead;
+							cursecthead<=ia24(nxtsecthead);
 							ambuf0:=(others=>'0');
 							ambuf1:=(others=>'0');
 							ambuf2:=(others=>'0');
@@ -3037,7 +3049,7 @@ begin
 						ambuf3:=(others=>'0');
 						trackwrote<='0';
 						trackrd<='1';
-						track_curaddr<=(others=>'0');
+						tc_op:=tc_zero;
 						sectcount<=(others=>'0');
 						newlen<=(others=>'0');
 						idcnt<=0;
@@ -3058,8 +3070,38 @@ begin
 				when others =>
 				end case;
 			end if;
+			case tc_op is
+				when tc_hold => null;
+				when tc_inc => track_curaddr<=track_curaddr+1;
+				when tc_zero => track_curaddr<=(others=>'0');
+				when tc_csp => track_curaddr<=csp_q(22 downto 9)-12;
+				when tc_bpos => track_curaddr<=bpos;
+				when tc_last => track_curaddr<="01100001101010";
+			end case;
 			if(ia_s)then
-				img_addr<=ia_b+ia_o;	-- one adder for every image address the FSM sets
+				case ia_k is
+					when ib_allot => ia_b:=(x"00000"&"00"&allotidx&"00");
+					when ib_track => ia_b:=(x"00000"&"00"&trackno&"00");
+					when ib_cursect => ia_b:=cursecthead;
+					when ib_fh => ia_b:=fh_q;
+					when ib_haddr => ia_b:=haddr;
+					when ib_img => ia_b:=img_addr;
+					when ib_mhead => ia_b:=mhead;
+					when ib_nxtsect => ia_b:=nxtsecthead;
+					when ib_ovl => ia_b:=ovlimg;
+					when ib_ps => ia_b:=psaddr;
+					when ib_zero => ia_b:=x"00000000";
+				end case;
+				case ia_ok is
+					when io_c => ia_o:=x"00000"&"00"&ia_oc;
+					when io_wb20 => ia_o:=x"00000020"+wbyte;
+					when io_wbm4 => ia_o:=x"00000020"+(wbyte-4);
+					when io_wb1c => ia_o:=x"0000001c"+wbyte;
+					when io_s10 => ia_o:=x"00000010"+(x"0000"&soff);
+					when io_s => ia_o:=(x"0000"&soff);
+					when io_trk => ia_o:=(x"0000"&"00"&(track_curaddr+1-ovlstart));
+				end case;
+				img_addr<=ia24(ia_b+ia_o);	-- one adder for every image address the FSM sets
 			end if;
 		end if;
 	end process;
@@ -3553,9 +3595,9 @@ begin
 			end if;
 			fp_q<=fpram(conv_integer(fp_ra));
 			if(fh_we='1')then
-				fhram(conv_integer(fh_wa))<=fh_wd;
+				fhram(conv_integer(fh_wa))<=fh_wd(23 downto 0);
 			end if;
-			fh_q<=fhram(conv_integer(fh_ra));
+			fh_q<=x"00" & fhram(conv_integer(fh_ra));
 			if(ct_we='1')then
 				ctram(conv_integer(ct_wa))<=ct_wd;
 			end if;
@@ -3569,9 +3611,9 @@ begin
 			end if;
 			csp_q<=cspram(conv_integer(csp_ra));
 			if(cfh_we='1')then
-				cfhram(conv_integer(cfh_wa))<=cfh_wd;
+				cfhram(conv_integer(cfh_wa))<=cfh_wd(23 downto 0);
 			end if;
-			cfh_q<=cfhram(conv_integer(cfh_ra));
+			cfh_q<=x"00" & cfhram(conv_integer(cfh_ra));
 			if(ovl_we='1')then
 				ovlram(conv_integer(img_unit & trackno))<=ovl_wd;
 			end if;
