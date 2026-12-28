@@ -2119,7 +2119,7 @@ signal	sndPSG2	:std_logic_vector(15 downto 0);
 signal	sndFMLb,sndFMRb,sndPSG2b	:std_logic_vector(15 downto 0);	-- the YM2608's output, 0 with Normal(SR)
 signal	monosnd	:std_logic_vector(15 downto 0);
 signal	sndL,sndR	:std_logic_vector(15 downto 0);
-signal	sndLw,sndRw	:std_logic_vector(17 downto 0);
+signal	sndLw,sndRw,sndCw	:std_logic_vector(17 downto 0);	-- sndCw: the part L and R share
 signal	snddatL,usnddatL	:std_logic_vector(15 downto 0);
 signal	snddatR,usnddatR	:std_logic_vector(15 downto 0);
 signal	SB2_ADR		:std_logic_vector(1 downto 0);
@@ -3975,8 +3975,9 @@ end process;
 		sndFMLb <= (others=>'0') when cSBN='1' else sndFML;
 		sndFMRb <= (others=>'0') when cSBN='1' else sndFMR;
 		sndPSG2b <= (others=>'0') when cSBN='1' else sndPSG2;
-		sndLw <= (sndFM(15)&sndFM(15)&sndFM) + (sndFMLb(15)&sndFMLb(15)&sndFMLb) + ("00"&sndPSG) + ("00"&sndPSG2b);
-		sndRw <= (sndFM(15)&sndFM(15)&sndFM) + (sndFMRb(15)&sndFMRb(15)&sndFMRb) + ("00"&sndPSG) + ("00"&sndPSG2b);
+		sndCw <= (sndFM(15)&sndFM(15)&sndFM) + ("00"&sndPSG) + ("00"&sndPSG2b);
+		sndLw <= sndCw + (sndFMLb(15)&sndFMLb(15)&sndFMLb);
+		sndRw <= sndCw + (sndFMRb(15)&sndFMRb(15)&sndFMRb);
 		sndL <= x"7fff" when sndLw(17)='0' and sndLw(16 downto 15)/="00" else x"8000" when sndLw(17)='1' and sndLw(16 downto 15)/="11" else sndLw(15 downto 0);
 		sndR <= x"7fff" when sndRw(17)='0' and sndRw(16 downto 15)/="00" else x"8000" when sndRw(17)='1' and sndRw(16 downto 15)/="11" else sndRw(15 downto 0);
 

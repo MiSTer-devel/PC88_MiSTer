@@ -35,18 +35,23 @@ port(
 end component;
 
 constant LEVEL	:integer	:=16#7fff#;
+constant LW		:integer	:=15+TCBITS;	-- lp stays in 0 to LEVEL*2**TCBITS, below 2**LW
 signal	sing_s	:std_logic;
 signal	beepen_s:std_logic;
 signal	spk		:std_logic;
 signal	div		:unsigned(DIVBITS-1 downto 0);
-signal	lp		:signed(16+TCBITS downto 0);	-- low-pass state, TCBITS fraction bits
-signal	x		:signed(16+TCBITS downto 0);
+signal	lp		:unsigned(LW-1 downto 0);	-- low-pass state, TCBITS fraction bits
+signal	x		:unsigned(LW-1 downto 0);
+signal	d		:signed(LW downto 0);	-- x-lp
+signal	dq		:signed(LW downto 0);	-- (x-lp)/2**TCBITS, rounded down
 begin
 	sings	:cdc_sync2 port map(sing,sing_s,clk);
 	beepens	:cdc_sync2 port map(beepen,beepen_s,clk);
 
 	spk<=sing_s or (beepen_s and beep);
-	x<=shift_left(to_signed(LEVEL,17+TCBITS),TCBITS) when spk='1' else (others=>'0');
+	x<=shift_left(to_unsigned(LEVEL,LW),TCBITS) when spk='1' else (others=>'0');
+	d<=signed('0' & x)-signed('0' & lp);
+	dq<=shift_right(d,TCBITS);
 
 	process(clk,rstn)begin
 		if(rstn='0')then
@@ -55,10 +60,10 @@ begin
 		elsif(clk' event and clk='1')then
 			div<=div+1;
 			if(div=0)then
-				lp<=lp+shift_right(x-lp,TCBITS);
+				lp<=lp+unsigned(dq(LW-1 downto 0));	-- mod 2**LW
 			end if;
 		end if;
 	end process;
 
-	sndout<=std_logic_vector(resize(shift_right(x-lp,TCBITS),16));
+	sndout<=std_logic_vector(resize(shift_right(d,TCBITS),16));
 end rtl;

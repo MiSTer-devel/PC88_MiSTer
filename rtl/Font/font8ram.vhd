@@ -22,6 +22,10 @@ end font8ram;
 architecture RTL of font8ram is
 	type MEM_T is array(0 to 2047) of std_logic_vector(7 downto 0);
 	signal	mem		:MEM_T := (others=>(others=>'0'));
+	--Written only by the loader, before the CPU first starts the CRTC: until then the text
+	--layer is off and the font read is not shown, so it needs no pass-through logic.
+	attribute ramstyle	:string;
+	attribute ramstyle of mem	:signal is "no_rw_check";
 	signal	ra		:integer range 0 to 2047 := 0;
 begin
 

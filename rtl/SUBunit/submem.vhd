@@ -57,6 +57,10 @@ architecture RTL of SUBMEM is
 	end function;
 
 	signal	rom		:ROM_T := (others=>(others=>'1'));
+	--Written only by the loader, before the sub CPU leaves reset (CPU_rstn waits for
+	--LOADER_DONE), so a read of the byte being written is never used: no pass-through logic.
+	attribute ramstyle	:string;
+	attribute ramstyle of rom	:signal is "no_rw_check";
 	signal	ram		:RAM_T := ram_init;
 	signal	romra	:integer range 0 to 8191 := 0;
 	signal	ramra	:integer range 0 to 16383 := 0;

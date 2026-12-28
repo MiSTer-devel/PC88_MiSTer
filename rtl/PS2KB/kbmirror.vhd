@@ -14,7 +14,7 @@ USE	IEEE.STD_LOGIC_UNSIGNED.ALL;
 --seen by the CPU one round later at most, about 9us.
 --
 --Sending starts once KBMAP has cleared the rows after reset (INITDONE). Until
---then the copy holds the cleared values, set again by crstn.
+--then, and again after crstn, the copy reads as cleared.
 entity kbmirror is
 port(
 	ADR		:in std_logic_vector(7 downto 0);
@@ -66,7 +66,16 @@ signal	sdata	:std_logic_vector(11 downto 0);
 signal	sdone	:std_logic;
 signal	mvalid	:std_logic;
 signal	mdata	:std_logic_vector(11 downto 0);
-signal	MIR		:MIR_T	:=MIR_CLR;
+--The copy in an MLAB, read without a register; MIRV tells the rows written since reset,
+--the others read as cleared. The row written is also kept for a clock (MWE, MWA, MWD): a read of
+--it in the clock after the write takes MWD, as the MLAB need not give it yet (no_rw_check).
+signal	MIR		:MIR_T;
+attribute ramstyle	:string;
+attribute ramstyle of MIR	:signal is "MLAB, no_rw_check";
+signal	MIRV	:std_logic_vector(15 downto 0):=(others=>'0');
+signal	MWE		:std_logic	:='0';
+signal	MWA		:integer range 0 to 15	:=0;
+signal	MWD		:std_logic_vector(7 downto 0);
 
 begin
 	--fclk side
@@ -104,17 +113,31 @@ begin
 	);
 
 	--cclk side
-	process(cclk,crstn)begin
-		if(crstn='0')then
-			MIR<=MIR_CLR;
-		elsif(cclk' event and cclk='1')then
+	process(cclk)begin
+		if(cclk' event and cclk='1')then
 			if(mvalid='1' and mdata(11 downto 8)/=x"f")then
 				MIR(conv_integer(mdata(11 downto 8)))<=mdata(7 downto 0);
+				MWE<='1';
+			else
+				MWE<='0';
+			end if;
+			MWA<=conv_integer(mdata(11 downto 8));
+			MWD<=mdata(7 downto 0);
+		end if;
+	end process;
+	process(cclk,crstn)begin
+		if(crstn='0')then
+			MIRV<=(others=>'0');
+		elsif(cclk' event and cclk='1')then
+			if(mvalid='1' and mdata(11 downto 8)/=x"f")then
+				MIRV(conv_integer(mdata(11 downto 8)))<='1';
 			end if;
 		end if;
 	end process;
 
-	DAT<=MIR(conv_integer(ADR(3 downto 0)));
+	DAT<=	MIR_CLR(0) when MIRV(conv_integer(ADR(3 downto 0)))='0' else
+			MWD when MWE='1' and MWA=conv_integer(ADR(3 downto 0)) else
+			MIR(conv_integer(ADR(3 downto 0)));
 
 	OE<=	'0' when IORQn='1' or RDn='1' else
 			'0' when ADR(7 downto 4)/=x"0" else

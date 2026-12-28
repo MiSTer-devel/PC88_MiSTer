@@ -17,8 +17,8 @@ USE	IEEE.STD_LOGIC_1164.ALL;
 --reads the status or the received byte, and clears RxRDY, at most three fclk
 --after the data the CPU gets was taken.
 --
---SB2C (the Sound Board II setting: 0 expansion, 1 onboard) is held with the
---address, so the access goes to the chip chosen when it was taken. The internal
+--The choice SB2C makes (the Sound Board II setting: 0 expansion, 1 onboard) is held
+--with the address, so the access goes to the chip chosen when it was taken. The internal
 --OPN gets a write one fclk long. The board OPNA gets its select until FM_CEN
 --has come twice, as its ADPCM-B RAM port only looks on FM_CEN and takes the
 --data on the next one; the port stays busy until then, so the held address and
@@ -103,8 +103,9 @@ end component;
 signal	slow		:std_logic;
 signal	acc_rd		:std_logic;
 signal	acc_wr		:std_logic;
-signal	cadr		:std_logic_vector(8 downto 0);
-signal	f_adr		:std_logic_vector(8 downto 0);
+signal	ckind		:std_logic_vector(1 downto 0);
+signal	cadr		:std_logic_vector(3 downto 0);	-- what the fclk side needs of SB2C & ADR: the kind and two address bits
+signal	f_adr		:std_logic_vector(3 downto 0);
 signal	f_wdat		:std_logic_vector(7 downto 0);
 signal	f_rd		:std_logic;
 signal	f_sel		:std_logic;
@@ -122,9 +123,16 @@ begin
 			'0';
 	acc_rd<=slow and not RDn;
 	acc_wr<=slow and not WRn;
-	cadr<=SB2C & ADR;
+	--Classified before the crossing; the address is held there, so the fclk side sees the same as from the full address.
+	ckind<=	"01" when ADR(7 downto 1)="0010000" else
+			"10" when SB2C='0' and ADR(7 downto 1)="0100010" else
+			"11" when SB2C='1' and ADR(7 downto 2)="010001" else
+			"11" when SB2C='0' and ADR(7 downto 3)&ADR(1)="101010" else
+			"00";
+	cadr<=	ckind & ADR(2) & ADR(0) when SB2C='0' else
+			ckind & ADR(1 downto 0);
 
-	port0	:cdc_busport generic map(9,8,false,true,true) port map(
+	port0	:cdc_busport generic map(4,8,false,true,true) port map(
 		acc_rd	=>acc_rd,
 		acc_wr	=>acc_wr,
 		adr		=>cadr,
@@ -151,7 +159,7 @@ begin
 
 	OE<=acc_rd;
 
-	f_com<='1' when f_adr(7 downto 1)="0010000" else '0';
+	f_com<='1' when f_adr(3 downto 2)="01" else '0';
 	COM_CSn<=not(f_sel and f_com);
 	COM_RDn<=not f_rd;
 	COM_WRn<=f_rd;
@@ -160,10 +168,8 @@ begin
 
 	--Expansion: 44h,45h the internal OPN (46h,47h read FFh), A8h,A9h,ACh,ADh the board OPNA.
 	--Onboard: 44h-47h the board OPNA.
-	f_fm1<='1' when f_adr(8)='0' and f_adr(7 downto 1)="0100010" else '0';
-	f_fm2<=	'1' when f_adr(8)='1' and f_adr(7 downto 2)="010001" else
-			'1' when f_adr(8)='0' and f_adr(7 downto 3)&f_adr(1)="101010" else
-			'0';
+	f_fm1<='1' when f_adr(3 downto 2)="10" else '0';
+	f_fm2<='1' when f_adr(3 downto 2)="11" else '0';
 
 	FM_WDAT<=f_wdat;
 	FM1_WRn<=not(f_sel and f_fm1 and not f_rd);
@@ -191,7 +197,7 @@ begin
 	FM2_CSn<=not fm2_act;
 	FM2_WRn<=not(fm2_act and not f_rd);
 	FM2_RDn<=not(fm2_act and f_rd);
-	FM2_ADR<=f_adr(2)&f_adr(0) when f_adr(8)='0' else f_adr(1 downto 0);
+	FM2_ADR<=f_adr(1 downto 0);
 
 	f_rdat<=COM_RDAT when f_com='1' else
 			FM1_RDAT when f_fm1='1' else

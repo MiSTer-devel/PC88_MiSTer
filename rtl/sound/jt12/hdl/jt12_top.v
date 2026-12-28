@@ -100,17 +100,22 @@ wire write = !cs_n && !wr_n;
 // For read_bus: the last byte written to any port, the register last selected at
 // the first address port (the SSG keeps it when the second one is written), and
 // whether the last address written was FFh at the first port (chip ID)
-reg [7:0] last_din, ssg_sel;
+reg [7:0] last_din;
+// ssg_sel[7:4] is only tested for zero, so one bit keeps it
+reg [3:0] ssg_lo;
+reg       ssg_hi;
+wire [7:0] ssg_sel = {3'd0, ssg_hi, ssg_lo};
 reg       id_sel;
 always @(posedge clk)
     if( rst ) begin
         last_din <= 8'd0;
-        ssg_sel  <= 8'd0;
+        ssg_lo   <= 4'd0;
+        ssg_hi   <= 1'b0;
         id_sel   <= 1'b0;
     end else if( write ) begin
         last_din <= din;
         if( !addr[0] ) begin
-            if( !addr[1] ) ssg_sel <= din;
+            if( !addr[1] ) begin ssg_lo <= din[3:0]; ssg_hi <= |din[7:4]; end
             id_sel <= !addr[1] && din==8'hff;
         end
     end

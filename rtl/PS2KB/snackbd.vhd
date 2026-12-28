@@ -35,7 +35,17 @@ constant FLTCYC	:integer	:=15;
 constant SYNCCYC	:integer	:=BITCYC*16;
 
 type ROW_T is array(0 to 15) of std_logic_vector(7 downto 0);
+--The rows in an MLAB, read without a register; rowv tells the rows written since the
+--last clear, the others read as all keys up. The row written is also kept for a clock (rwp, rwa,
+--rwd): a read of it in the clock after the write takes rwd, as the MLAB need not give it yet (no_rw_check).
 signal	rows	:ROW_T;
+attribute ramstyle	:string;
+attribute ramstyle of rows	:signal is "MLAB, no_rw_check";
+signal	rowv	:std_logic_vector(15 downto 0);
+signal	rwe		:std_logic;
+signal	rwp		:std_logic	:='0';
+signal	rwa		:integer range 0 to 15	:=0;
+signal	rwd		:std_logic_vector(7 downto 0);
 
 signal	en_s	:std_logic;
 signal	rx_s	:std_logic_vector(1 downto 0);
@@ -44,8 +54,7 @@ signal	fcnt	:integer range 0 to FLTCYC;
 
 type ST_T is (ST_SYNC,ST_IDLE,ST_START,ST_DATA,ST_STOP);
 signal	st		:ST_T;
-signal	bcnt	:integer range 0 to BITCYC;
-signal	hcnt	:integer range 0 to SYNCCYC;
+signal	cnt		:integer range 0 to SYNCCYC;	-- ST_SYNC: clocks of idle line; ST_START and ST_DATA: clocks left in the bit
 signal	nbit	:integer range 0 to 13;
 signal	sr		:std_logic_vector(12 downto 0);
 
@@ -73,53 +82,52 @@ begin
 
 	process(clk,rstn)begin
 		if(rstn='0')then
-			rows<=(others=>(others=>'1'));
+			rowv<=(others=>'0');
 			st<=ST_SYNC;
-			bcnt<=0;
-			hcnt<=0;
+			cnt<=0;
 			nbit<=0;
 			sr<=(others=>'1');
 		elsif(clk' event and clk='1')then
 			if(en_s='0')then
-				rows<=(others=>(others=>'1'));
+				rowv<=(others=>'0');
 				st<=ST_SYNC;
-				hcnt<=0;
+				cnt<=0;
 			else
 				case st is
 				when ST_SYNC =>
 					--after reset or turning on, wait for a gap so that a frame
 					--already on the line is not taken from its middle
 					if(rx='0')then
-						hcnt<=0;
-					elsif(hcnt=SYNCCYC)then
+						cnt<=0;
+					elsif(cnt=SYNCCYC)then
 						st<=ST_IDLE;
 					else
-						hcnt<=hcnt+1;
+						cnt<=cnt+1;
 					end if;
 				when ST_IDLE =>
 					if(rx='0')then
-						bcnt<=BITCYC/2;
+						cnt<=BITCYC/2;
 						st<=ST_START;
 					end if;
 				when ST_START =>
-					if(bcnt/=0)then
-						bcnt<=bcnt-1;
+					if(cnt/=0)then
+						cnt<=cnt-1;
 					elsif(rx='0')then
-						bcnt<=BITCYC;
+						cnt<=BITCYC;
 						nbit<=0;
 						st<=ST_DATA;
 					else
 						st<=ST_IDLE;
 					end if;
 				when ST_DATA =>
-					if(bcnt/=0)then
-						bcnt<=bcnt-1;
+					if(cnt/=0)then
+						cnt<=cnt-1;
 					else
 						sr<=rx & sr(12 downto 1);
-						bcnt<=BITCYC;
+						cnt<=BITCYC;
 						if(nbit=12)then
 							--the parity bit is taken and dropped
-							rows(to_integer(unsigned(sr(4 downto 1))))<=sr(12 downto 5);
+							rowv(to_integer(unsigned(sr(4 downto 1))))<='1';
 							st<=ST_STOP;
 						else
 							nbit<=nbit+1;
@@ -135,6 +143,20 @@ begin
 		end if;
 	end process;
 
-	SCANDAT<=rows(to_integer(unsigned(SCANADR)));
+	--the row write of ST_DATA above
+	rwe<='1' when en_s='1' and st=ST_DATA and cnt=0 and nbit=12 else '0';
+	process(clk)begin
+		if(clk' event and clk='1')then
+			if(rwe='1')then
+				rows(to_integer(unsigned(sr(4 downto 1))))<=sr(12 downto 5);
+			end if;
+			rwp<=rwe;
+			rwa<=to_integer(unsigned(sr(4 downto 1)));
+			rwd<=sr(12 downto 5);
+		end if;
+	end process;
+	SCANDAT<=	x"FF" when rowv(to_integer(unsigned(SCANADR)))='0' else
+				rwd when rwp='1' and rwa=to_integer(unsigned(SCANADR)) else
+				rows(to_integer(unsigned(SCANADR)));
 
 end rtl;
