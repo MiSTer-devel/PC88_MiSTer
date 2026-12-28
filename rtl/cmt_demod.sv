@@ -50,13 +50,14 @@ localparam int THRESH    = CLK_HZ / 3394;   // 5893 clocks at 20 MHz
 localparam int TIMEOUT   = 2 * HALF_1200;   // no edge for this long = no carrier
 
 localparam int CW = $clog2(TIMEOUT + 1);
+localparam int PW = $clog2(THRESH + 1);   // pend_cnt is loaded with THRESH - cnt, 1 to THRESH
 
 reg [CW-1:0] cnt;        // clocks since the last edge of `level`
 reg          level_d;
 reg          mark;       // tone currently being received: 1 = 2400 Hz, 0 = 1200 Hz
 
 // a change that has been decided but is waiting to land on its bit boundary + THRESH
-reg [CW-1:0] pend_cnt;
+reg [PW-1:0] pend_cnt;
 reg          pend_val;
 reg          pend_act;
 
@@ -94,7 +95,7 @@ always @(posedge clk) begin
 				// space -> mark. The boundary was `cnt` clocks ago, so wait out the rest.
 				mark     <= 1'b1;
 				pend_val <= 1'b1;
-				pend_cnt <= CW'(THRESH) - cnt;
+				pend_cnt <= PW'(CW'(THRESH) - cnt);
 				pend_act <= 1'b1;
 			end
 		end

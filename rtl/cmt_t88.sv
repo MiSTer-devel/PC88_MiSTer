@@ -64,21 +64,15 @@ localparam S_HDR   = 4'd0,  S_TAG   = 4'd1,  S_LEN  = 4'd2,  S_DISP = 4'd3,
 
 reg [3:0]  st = S_HDR;
 reg [15:0] tag = 0, blen = 0;
-reg [31:0] cnt = 0;          // bytes left, used by several states
+reg [15:0] cnt = 0;          // bytes left, used by several states; never above a block length
 reg [3:0]  sub = 0;          // position within a sub-header
 reg [31:0] ticks = 0;        // ticks left to wait
-reg [31:0] tclk = 0;         // clocks within the current tick
+localparam int TW = $clog2(TICK_CLK + 1);
+reg [TW-1:0] tclk = 0;       // clocks within the current tick; loaded with TICK_CLK only
 reg [15:0] dlen = 0;
 
 // one byte taken from the file
 wire take = fbyte_valid && fbyte_ack;
-
-// The data served is the smaller of data_len and what the block holds; the rest is skipped.
-wire [31:0] blen32 = {16'd0, blen};
-wire [31:0] dlen32 = {16'd0, dlen};
-wire [31:0] room32 = (blen32 >= 32'd12) ? (blen32 - 32'd12) : 32'd0;
-wire [31:0] use32  = (dlen32 < room32) ? dlen32 : room32;
-wire [31:0] rest32 = room32 - use32;
 
 always @(posedge clk) begin
 	fbyte_ack   <= 1'b0;
@@ -88,7 +82,7 @@ always @(posedge clk) begin
 	end else if (eof && !fbyte_valid && (
 			st == S_HDR || st == S_TAG || st == S_LEN || st == S_TIME || st == S_SUB ||
 			(st == S_SKIP && cnt != 0) || (st == S_TAIL && cnt != 0) ||
-			(st == S_DATA && cnt != 0 && !obyte_valid))) begin
+			(st == S_DATA && cnt != 0 && dlen != 0 && !obyte_valid))) begin
 		// the file ended while a byte was expected
 		bad_tag <= 1'b1; obyte_valid <= 1'b0; st <= S_BAD; carrier <= 1'b0; space <= 1'b0;
 	end else begin
@@ -119,7 +113,7 @@ always @(posedge clk) begin
 			space   <= 1'b0;
 			case (tag)
 			16'h0000: begin done <= 1'b1; st <= S_DONE; end
-			16'h0001, 16'h0010: begin cnt <= {16'd0, blen}; st <= S_SKIP; end   // VERSION / COMMENT
+			16'h0001, 16'h0010: begin cnt <= blen; st <= S_SKIP; end   // VERSION / COMMENT
 			16'h0100, 16'h0102, 16'h0103: begin                                 // GAP / SPACE / MARK
 				if (blen != 16'd8) begin bad_tag <= 1'b1; st <= S_BAD; end
 				else begin
@@ -128,9 +122,9 @@ always @(posedge clk) begin
 			end
 			16'h0101: begin                                                     // DATA
 				if (blen < 16'd12) begin bad_tag <= 1'b1; st <= S_BAD; end
-				else begin cnt <= 12; sub <= 0; st <= S_SUB; end
+				else begin cnt <= blen; sub <= 0; st <= S_SUB; end
 			end
-			default: begin cnt <= {16'd0, blen}; st <= S_SKIP; end              // other tags are skipped
+			default: begin cnt <= blen; st <= S_SKIP; end              // other tags are skipped
 			endcase
 		end
 		S_SKIP: begin
@@ -145,7 +139,7 @@ always @(posedge clk) begin
 			if (take) begin
 				if (sub >= 4) ticks <= {fbyte, ticks[31:8]};   // low byte first
 				sub <= sub + 1'd1;
-				if (cnt == 1) begin tclk <= TICK_CLK[31:0]; st <= S_WAIT; end
+				if (cnt == 1) begin tclk <= TW'(TICK_CLK); st <= S_WAIT; end
 				cnt <= cnt - 1'd1;
 			end
 		end
@@ -156,10 +150,10 @@ always @(posedge clk) begin
 			if (ticks == 0) begin sub <= 0; st <= S_TAG; end
 			else if (!run) ;
 			else if (ser_busy) ;
-			else if (tclk == 0) begin tclk <= TICK_CLK[31:0]; ticks <= ticks - 1'd1; end
+			else if (tclk == 0) begin tclk <= TW'(TICK_CLK); ticks <= ticks - 1'd1; end
 			else tclk <= tclk - 1'd1;
 		end
-		S_SUB: begin                       // the 12-byte DATA sub-header
+		S_SUB: begin                       // the 12-byte DATA sub-header; cnt counts the whole block
 			if (fbyte_valid && !fbyte_ack) fbyte_ack <= 1'b1;
 			if (take) begin
 				case (sub)
@@ -169,15 +163,12 @@ always @(posedge clk) begin
 				default: ;
 				endcase
 				sub <= sub + 1'd1;
-				if (cnt == 1) begin
-					cnt <= use32;
-					st  <= S_DATA;
-				end else cnt <= cnt - 1'd1;
+				if (sub == 4'd11) st <= S_DATA;
+				cnt <= cnt - 1'd1;
 			end
 		end
-		S_DATA: begin
-			if (cnt == 0) begin
-				cnt <= rest32;
+		S_DATA: begin                      // the smaller of data_len and what the block holds; the rest is skipped
+			if (cnt == 0 || dlen == 0) begin
 				st  <= S_TAIL;
 			end else if (!obyte_valid) begin
 				if (fbyte_valid && !fbyte_ack) fbyte_ack <= 1'b1;
@@ -185,6 +176,7 @@ always @(posedge clk) begin
 			end else if (obyte_ack) begin
 				obyte_valid <= 1'b0;
 				cnt <= cnt - 1'd1;
+				dlen <= dlen - 1'd1;
 			end
 		end
 		S_TAIL: begin

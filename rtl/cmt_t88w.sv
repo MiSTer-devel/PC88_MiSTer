@@ -90,8 +90,14 @@ localparam [191:0] MAGIC = {"PC-8801 Tape Image(T88)", 8'h00};
 localparam S_OFF = 3'd0, S_MAGIC = 3'd1, S_TAG = 3'd2, S_PAY = 3'd3,
            S_WAIT = 3'd4, S_DONE = 3'd5;
 
-// Header buffer: the magic (24) and record headers (up to 16) share it.
-reg  [7:0] tbuf [0:23];
+// The record header being sent: which record, and the values it was made from (taken when
+// the record is picked). The bytes are made on read. start_tick is pos_t itself, which moves
+// on by length_ticks only once the record has been sent.
+localparam [2:0] R_END = 3'd0, R_MAGIC = 3'd1, R_VER = 3'd2, R_DATA = 3'd3, R_MARK = 3'd4;
+reg  [2:0] hk  = R_END;
+reg [21:0] hl  = 0;         // length_ticks (DATA: at most PAY_MAX*88, below 2^22 for PAY_MAX up to 47662)
+reg        hs  = 1'b0;      // DATA: 1200 baud
+reg  [7:0] hbyte;
 reg  [4:0] tlen  = 0;
 reg  [4:0] eidx  = 0;
 
@@ -113,8 +119,9 @@ reg  [PAW:0] eptr  = 0;
 
 // Ticks. Here a tick is TICK_CLK clocks while cmt_t88 uses TICK_CLK + 1; the
 // 0.02% difference is ignored since only wait lengths are played back.
-reg [31:0] tdiv = 0;
-wire       tick = (tdiv == TICK_CLK - 1);
+localparam int DW = $clog2(TICK_CLK);
+reg [DW-1:0] tdiv = 0;     // 0 to TICK_CLK - 1
+wire       tick = (tdiv == DW'(TICK_CLK - 1));
 
 // Silence since the last byte, in ticks. Saturates at 22 bits (about 14.5 minutes),
 // far longer than any pause a program leaves.
@@ -153,7 +160,35 @@ wire [PAW:0] rd_sel = (st == S_PAY && dout_valid && dout_ack) ? eptr + 1'd1 : ep
 always @(posedge clk) if (pay_we) pay[pay_wa] <= pay_wd;
 always @(posedge clk) pay_q <= pay[{ebank, rd_sel[PAW-1:0]}];
 
-assign dout = (st == S_PAY) ? pay_q : tbuf[eidx];
+wire [15:0] hdl = 16'(32'(elen) + 12);   // DATA: len (12 + body); elen is the body length
+always @* begin
+	hbyte = 8'h00;
+	case (hk)
+	R_MAGIC: hbyte = MAGIC[191 - 8*eidx -: 8];
+	R_VER:   case (eidx) 5'd0: hbyte = 8'h01; 5'd2: hbyte = 8'h02; 5'd5: hbyte = 8'h01; default: ; endcase
+	R_DATA, R_MARK:
+		case (eidx)
+		5'd0:  hbyte = (hk == R_DATA) ? 8'h01 : 8'h03;
+		5'd1:  hbyte = 8'h01;
+		5'd2:  hbyte = (hk == R_DATA) ? hdl[7:0] : 8'h08;
+		5'd3:  hbyte = (hk == R_DATA) ? hdl[15:8] : 8'h00;
+		5'd4:  hbyte = pos_t[7:0];
+		5'd5:  hbyte = pos_t[15:8];
+		5'd6:  hbyte = pos_t[23:16];
+		5'd7:  hbyte = pos_t[31:24];
+		5'd8:  hbyte = hl[7:0];
+		5'd9:  hbyte = hl[15:8];
+		5'd10: hbyte = {2'b0, hl[21:16]};
+		5'd12: hbyte = (hk == R_DATA) ? 8'(elen) : 8'h00;
+		5'd13: hbyte = (hk == R_DATA) ? 8'(32'(elen) >> 8) : 8'h00;
+		5'd14: hbyte = (hk == R_DATA) ? 8'hCC : 8'h00;
+		5'd15: hbyte = (hk == R_DATA && hs) ? 8'h01 : 8'h00;
+		default: ;
+		endcase
+	default: ;
+	endcase
+end
+assign dout = (st == S_PAY) ? pay_q : hbyte;
 
 // the current output byte is taken
 wire adv = dout_valid & dout_ack;
@@ -166,8 +201,6 @@ assign idle = (st == S_WAIT) || (st == S_OFF);
 
 // length_ticks of a DATA record; at most 512 * 88, fits in 16 bits.
 wire [31:0] dlen_t = 32'(dp_len) * 32'(tpb);
-
-integer i;
 
 always @(posedge clk) begin
 	// Order matters: (1) the fill side sets what to queue, (2) the output side
@@ -193,7 +226,7 @@ always @(posedge clk) begin
 		dout_valid <= 0; done <= 0; overrun <= 0;
 		wbank <= 0; wcnt <= 0; idle_t <= 0; pos_t <= 0; tdiv <= 0;
 	end else begin
-		tdiv <= tick ? 32'd0 : tdiv + 32'd1;
+		tdiv <= tick ? DW'(0) : tdiv + 1'd1;
 
 		// (1) fill side
 		if (sess && din_valid) begin
@@ -208,7 +241,7 @@ always @(posedge clk) begin
 			// start writing on the first byte (see session start below)
 			if (need_magic) begin
 				need_magic <= 1'b0;
-				for (i = 0; i < 24; i = i + 1) tbuf[i] <= MAGIC[191 - 8*i -: 8];
+				hk <= R_MAGIC;
 				tlen <= 5'd24;
 				eidx <= 5'd0;
 				elen <= 0;
@@ -292,6 +325,7 @@ always @(posedge clk) begin
 					end else begin
 						dout_valid <= 1'b0;
 						st <= S_WAIT;
+						if (hk == R_MARK) pos_t <= pos_t + {10'd0, hl};
 					end
 				end else eidx <= eidx + 1'd1;
 			end
@@ -302,6 +336,7 @@ always @(posedge clk) begin
 				if (eptr + 1'd1 >= elen) begin
 					dout_valid <= 1'b0;
 					st <= S_WAIT;
+					pos_t <= pos_t + {10'd0, hl};   // a body is only sent for DATA
 				end else eptr <= eptr + 1'd1;
 			end
 		end
@@ -311,45 +346,27 @@ always @(posedge clk) begin
 			// that a MARK queued before the pending DATA goes first.
 			if (need_ver) begin
 				need_ver <= 1'b0;
-				tbuf[0] <= 8'h01; tbuf[1] <= 8'h00;   // tag = VERSION
-				tbuf[2] <= 8'h02; tbuf[3] <= 8'h00;   // len = 2
-				tbuf[4] <= 8'h00; tbuf[5] <= 8'h01;   // 0x0100
+				hk <= R_VER;   // tag VERSION, len 2, 0x0100
 				tlen <= 5'd6; eidx <= 0; elen <= 0;
 				dout_valid <= 1'b1; st <= S_TAG;
 			end else if (data_pend && !(mark_pend && mark_first)) begin
 				// DATA: 16-byte header (tag, len, 12-byte sub-header); len is 12 + body
-				tbuf[0]  <= 8'h01; tbuf[1] <= 8'h01;                      // tag = DATA
-				tbuf[2]  <= 8'(32'(dp_len) + 12);
-				tbuf[3]  <= 8'((32'(dp_len) + 12) >> 8);
-				tbuf[4]  <= pos_t[7:0];    tbuf[5]  <= pos_t[15:8];       // start_tick
-				tbuf[6]  <= pos_t[23:16];  tbuf[7]  <= pos_t[31:24];
-				tbuf[8]  <= dlen_t[7:0];   tbuf[9]  <= dlen_t[15:8];      // length_ticks
-				tbuf[10] <= dlen_t[23:16]; tbuf[11] <= dlen_t[31:24];
-				tbuf[12] <= 8'(dp_len);    tbuf[13] <= 8'(32'(dp_len) >> 8);   // data_len
-				tbuf[14] <= 8'hCC;                                         // fmt
-				tbuf[15] <= spd_l ? 8'h01 : 8'h00;
+				// tag DATA, len, start_tick, length_ticks, data_len (elen), fmt CCh, speed
+				hk <= R_DATA; hl <= dlen_t[21:0]; hs <= spd_l;
 				tlen  <= 5'd16; eidx <= 0;
 				// eptr is reset here, not when the body starts, so the registered
 				// read has the first body byte ready after the header.
 				ebank <= dp_bank; elen <= dp_len; eptr <= 0;
-				pos_t <= pos_t + dlen_t;
 				data_take = 1'b1;
 				dout_valid <= 1'b1; st <= S_TAG;
 			end else if (mark_pend) begin
 				// MARK: tag, len, start_tick, length_ticks
-				tbuf[0] <= 8'h03; tbuf[1] <= 8'h01;   // tag = MARK
-				tbuf[2] <= 8'h08; tbuf[3] <= 8'h00;   // len = 8
-				tbuf[4] <= pos_t[7:0];    tbuf[5]  <= pos_t[15:8];
-				tbuf[6] <= pos_t[23:16];  tbuf[7]  <= pos_t[31:24];
-				tbuf[8] <= mp_ticks[7:0]; tbuf[9]  <= mp_ticks[15:8];
-				tbuf[10] <= {2'b0, mp_ticks[21:16]}; tbuf[11] <= 8'h00;
+				hk <= R_MARK; hl <= mp_ticks;   // tag MARK, len 8, start_tick, length_ticks
 				tlen <= 5'd12; eidx <= 0; elen <= 0;
-				pos_t <= pos_t + {10'd0, mp_ticks};
 				mark_take = 1'b1;
 				dout_valid <= 1'b1; st <= S_TAG;
 			end else if (end_pend) begin
-				tbuf[0] <= 8'h00; tbuf[1] <= 8'h00;   // tag = END
-				tbuf[2] <= 8'h00; tbuf[3] <= 8'h00;   // len = 0
+				hk <= R_END;   // tag END, len 0
 				tlen <= 5'd4; eidx <= 0; elen <= 0;
 				end_pend <= 1'b0;
 				dout_valid <= 1'b1; st <= S_TAG;

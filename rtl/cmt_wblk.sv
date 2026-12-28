@@ -133,7 +133,8 @@ reg        wface = 0, sface = 0, pend_face = 0;
 reg [8:0]  wptr  = 0;
 reg [31:0] face_i = 0;      // index of the next block to hand over; capacity is checked on it
 // flush state
-reg [31:0] idle_c    = 0;   // clocks with the motor off
+localparam int IW = $clog2(FLUSH_CLK + 1);
+reg [IW-1:0] idle_c  = 0;   // clocks with the motor off (0 to FLUSH_CLK)
 reg [8:0]  keep_ptr  = 0;   // write position before padding, restored afterwards
 reg        flushing  = 0;   // padding for a flush
 reg        flush_send = 0;  // this write is a flush: face_i does not advance
@@ -417,7 +418,7 @@ always @(posedge clk) begin
 				end
 				// flush after the motor has been off for FLUSH_CLK clocks
 				if (run) idle_c <= 0;
-				else if (idle_c != FLUSH_CLK[31:0]) idle_c <= idle_c + 32'd1;
+				else if (idle_c != IW'(FLUSH_CLK)) idle_c <= idle_c + 1'd1;
 				// only once cmt_t88w is idle (see src_idle) and the SD side is clear
 				else if (dirty && src_idle && !flush_busy && !send_pend && !send_busy && !sd_wr) begin
 					keep_ptr    <= wptr;
