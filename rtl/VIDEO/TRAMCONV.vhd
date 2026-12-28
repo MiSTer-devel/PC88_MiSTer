@@ -155,12 +155,11 @@ signal	LINES		:integer range 0 to ROWCAP;
 --to the MRAM_WAIT waits, where an SDRAM read is already outstanding and cannot be
 --canceled. A line is 640 steps (31kHz), about 815 steps (24kHz) or about 1266 steps (15kHz).
 constant STUCKMAX	:integer	:=511;
-signal	stuckcnt	:integer range 0 to STUCKMAX;
+signal	stuckcnt	:integer range 0 to STUCKMAX;	-- also counts in ST_WAITREL; 0 on entry to both
 
 --After a release, BUSACKn must stay high this many steps before the next request
 --(about four cycles of the 4MHz CPU clock).
 constant RELQUIET	:integer	:=20;
-signal	relcnt		:integer range 0 to RELQUIET;
 
 --V1S: each text row is requested one row before it is drawn and is moved
 --byte by byte (BFW below). The settings are taken once per frame, at CAPLINE.
@@ -311,6 +310,7 @@ signal	SPK			:integer range 0 to ROWCAP+2;
 signal	SPE			:std_logic_vector(1 downto 0);
 signal	SPRA,SPRB	:std_logic_vector(15 downto 0);
 signal	SPRR,SPRC	:integer range 0 to RMAX;
+signal	SPXR		:integer range 0 to 32768;	-- DMRLR when the run from DMSPA ran out again in the row, else 0
 signal	SPMr,SPLMa	:std_logic_vector(7 downto 0);
 signal	SPAr,SPLAa	:std_logic_vector(15 downto 0);
 signal	SPOK		:std_logic;	-- a write seen now made the row just moved change over in its middle
@@ -356,25 +356,36 @@ signal	PKA			:std_logic_vector(11 downto 0);	-- (the read of row 0 leaves RDADR 
 --The attribute at the start of each row, without the over and under lines (CURATR has
 --them clear between rows): bits 7 and 5..0
 type ATRK_T is array(0 to ROWCAP-1) of std_logic_vector(6 downto 0);
-signal	ATRK		:ATRK_T;
+signal	ATRK		:ATRK_T;	-- in MLAB: written after the row starts (ATW*), read without a register
+attribute ramstyle :string;
+attribute ramstyle of ATRK :signal is "MLAB, no_rw_check";
+signal	ATRK0		:std_logic_vector(6 downto 0);	-- row 0 of it, for the last row of a restart frame (QLP)
+signal	ATWE		:std_logic:='0';	-- not reset: a write taken just before a reset still goes in, as with registers
+signal	ATWA		:integer range 0 to ROWCAP-1;
+signal	ATWD		:std_logic_vector(6 downto 0);
+signal	ATRS		:integer range 0 to ROWCAP-1;	-- the row read again (irk in the process)
+signal	ATRQ		:std_logic_vector(6 downto 0);	-- ATRK at ATRS, with a write still pending
 signal	RDOFS		:std_logic_vector(15 downto 0);	-- the byte of the row read now (text or attribute)
 signal	RDA			:std_logic_vector(15 downto 0);	-- its address
 --The address of byte o of a row that starts at s: past TC (rm bytes on) it comes from where the
 --8257 reloads (rla), and in a row that changes over to another address at byte sm, from sa
 function ra(s,o :std_logic_vector(15 downto 0); rm :integer; rla :std_logic_vector(15 downto 0); fol :std_logic;
 	spl :std_logic; sm :std_logic_vector(7 downto 0); sa :std_logic_vector(15 downto 0)) return std_logic_vector is
+variable b,d	:std_logic_vector(15 downto 0);	-- the start of the run and the offset in it: one adder
 begin
 	if(spl='1' and o>=(x"00" & sm))then
 		--(the run from sa may run out again in the row: from byte rm on, the bytes come from rla)
 		if(fol='1' and conv_integer(o)>=rm)then
-			return rla+(o-conv_std_logic_vector(rm,16));
+			b:=rla; d:=o-conv_std_logic_vector(rm,16);
+		else
+			b:=sa; d:=o-(x"00" & sm);
 		end if;
-		return sa+(o-(x"00" & sm));
 	elsif(fol='1' and conv_integer(o)>=rm)then
-		return rla+(o-conv_std_logic_vector(rm,16));
+		b:=rla; d:=o-conv_std_logic_vector(rm,16);
 	else
-		return s+o;
+		b:=s; d:=o;
 	end if;
+	return b+d;
 end function;
 --The start of the next row, and the bytes from there to TC
 function nxa(s,l :std_logic_vector(15 downto 0); rm :integer; rla :std_logic_vector(15 downto 0); fol :std_logic) return std_logic_vector is
@@ -468,6 +479,17 @@ begin
 			PBQ<=PBUF(conv_integer(PBRA));
 		end if;
 	end process;
+	--the attribute at the start of each row (an MLAB: written from the clock after the row starts
+	--to the next ce, read without a register; a read of the row still being written takes the pending value)
+	process(clk)begin
+		if(clk' event and clk='1')then
+			if(ATWE='1')then
+				ATRK(ATWA)<=ATWD;
+			end if;
+		end if;
+	end process;
+	ATRS<=SPK when SPP='1' and SPE=REPOCH and SPK<LINECNT and FOL='1' else RRK when RRK<LEND else 0;
+	ATRQ<=ATWD when ATWE='1' and ATWA=ATRS else ATRK(ATRS);
 	TRAM_ADR<=PKA when PKM='1' else RDADR(11 downto 0);
 	STRI<=0 when PFROW='1' or LINECNT=0 else LINECNT-1;
 	STEL<='1' when BLKR='0' and LINESKIP='0' and RRLA='0' and RPTR='0' and EPOCH=REPOCH
@@ -556,6 +578,7 @@ begin
 	--(only where the row after this one starts where it ends, and is moved; a row is made in the time of about 20 bytes)
 	PRN<='1' when PRX0='1' and LINECNT<REQ and DMA0='1' and STPR='0' and RRP='0' else '0';
 	PRZ<='1' when PRX0='1' and LINECNT>=REQ and XREQ='1' and DMXF='1' and F0OK='1' and FOL='1' and RSP='0' and capROWS>=2 else '0';
+	SPXR<=conv_integer(DMRLR) when DMSPX='1' else 0;
 	RDA<=ra(STXTADR,RDOFS,RREM,RLA,FOLL,SPLON and FOLL and not PKM,SPLMa,SPLAa);
 	--A request still waiting when 64h, 65h is written moves its row from the new values too
 	EVK<=	0		when DMPD='1' and DNX=0 else
@@ -659,7 +682,6 @@ begin
 			waitcount<=0;
 			LINESKIP<='0';
 			stuckcnt<=0;
-			relcnt<=0;
 			MRAM_WAITr<='0';
 			BUSACKnr<='1';
 			VRETr<='1';
@@ -818,6 +840,7 @@ begin
 				end if;
 				TVRAM_WR<='0';
 				PBWE<='0';
+				ATWE<='0';
 				DONE<='0';
 				evu:=false;
 				rqn:=false;
@@ -1187,7 +1210,7 @@ begin
 							SDSTADR<=conv_std_logic_vector((capROWS-1)*LINECHARS*2,TVAW);
 							CDSTADR<=conv_std_logic_vector((capROWS-1)*LINECHARS*2,TVAW);
 							--the attribute the frame started with (the blank rows still decode theirs)
-							CURATR<='0' & ATRK(0)(6) & '0' & ATRK(0)(5 downto 0);
+							CURATR<='0' & ATRK0(6) & '0' & ATRK0(5 downto 0);
 							LINESKIP<='0';
 							RRLA<='1';
 							QLP<='0';
@@ -1205,7 +1228,7 @@ begin
 							RLR<=SPRC;
 							SDSTADR<=conv_std_logic_vector(irk*LINECHARS*2,TVAW);
 							CDSTADR<=conv_std_logic_vector(irk*LINECHARS*2,TVAW);
-							CURATR<='0' & ATRK(irk)(6) & '0' & ATRK(irk)(5 downto 0);
+							CURATR<='0' & ATRQ(6) & '0' & ATRQ(5 downto 0);
 							LINESKIP<='0';
 							SPP<='0';
 							SPLON<='1';
@@ -1224,7 +1247,7 @@ begin
 							RLR<=RRC;
 							SDSTADR<=conv_std_logic_vector(irk*LINECHARS*2,TVAW);
 							CDSTADR<=conv_std_logic_vector(irk*LINECHARS*2,TVAW);
-							CURATR<='0' & ATRK(irk)(6) & '0' & ATRK(irk)(5 downto 0);
+							CURATR<='0' & ATRQ(6) & '0' & ATRQ(5 downto 0);
 							LINESKIP<='0';
 							RRP<='0';
 							if(capV1S='0')then
@@ -1236,7 +1259,12 @@ begin
 							if(LINECNT<LEND)then
 		--					if(LINECNT<LINES-1)then
 								LINECNT<=LINECNT+1;
-								ATRK(LINECNT)<=CURATR(7) & CURATR(5 downto 0);
+								ATWE<='1';
+								ATWA<=LINECNT;
+								ATWD<=CURATR(7) & CURATR(5 downto 0);
+								if(LINECNT=0)then
+									ATRK0<=CURATR(7) & CURATR(5 downto 0);
+								end if;
 								PSLK(LINECNT)<=PSL;
 								if(EVOK='1' and EPOCH=REPOCH and EVK=LINECNT and FOL='1')then
 									--This row is moved after the write to 64h, 65h seen now: from the new values
@@ -1780,7 +1808,7 @@ begin
 						RPTR<='0';
 						BUSREQi<='1';
 						BUS_USE<='0';
-						relcnt<=0;
+						stuckcnt<=0;
 						if(rTMODE='1')then
 							STATE<=ST_WAITREL;
 						else
@@ -1790,11 +1818,11 @@ begin
 						--Wait until the CPU has taken the bus back and can no longer grant
 						--the request just withdrawn.
 						if(BUSACKnr='0')then
-							relcnt<=0;
-						elsif(relcnt=RELQUIET)then
+							stuckcnt<=0;
+						elsif(stuckcnt=RELQUIET)then
 							STATE<=ST_IDLE;
 						else
-							relcnt<=relcnt+1;
+							stuckcnt<=stuckcnt+1;
 						end if;
 					when others=>
 						STATE<=ST_RELBUS;
@@ -1992,11 +2020,7 @@ begin
 					SPE<=EPOCH;
 					SPRA<=DMRSA;
 					--(DMSPX: the run from DMSPA ran out again in the row, at byte DMNXR+LINEADD-DMRLR, TDMAREGS)
-					if(DMSPX='1')then
-						SPRR<=sat(conv_integer(DMNXR)+conv_integer(LINEADD)-conv_integer(DMRLR));
-					else
-						SPRR<=sat(conv_integer(DMNXR)+conv_integer(LINEADD));
-					end if;
+					SPRR<=sat(conv_integer(DMNXR)+conv_integer(LINEADD)-SPXR);
 					SPRB<=DMRLA;
 					SPRC<=sat(conv_integer(DMRLR));
 					SPMr<=DMSPM;

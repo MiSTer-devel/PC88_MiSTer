@@ -157,8 +157,8 @@ begin
 	base<=1 when FAST='1' else 0;
 
 	process(clk,rstn)
-	variable nph	:integer range 0 to 65535;
-	variable jph	:integer range -2304 to 67838;
+	variable nph	:unsigned(15 downto 0);
+	variable jph	:unsigned(15 downto 0);
 	begin
 		if(rstn='0')then
 			cnt<=0;
@@ -181,18 +181,10 @@ begin
 				ln<=not ln;
 			end if;
 			if(ce_f='1')then
-				if(ph+step>65535)then
-					nph:=ph+step-65536;
-				else
-					nph:=ph+step;
-				end if;
-				ph<=nph;
-				jph:=nph+rnd;
-				if(jph<0)then
-					jph:=jph+65536;
-				elsif(jph>65535)then
-					jph:=jph-65536;
-				end if;
+				--Both wrap at 65536: ph+step is below 131072 and nph+rnd within -2304 to 67838.
+				nph:=to_unsigned(ph,16)+to_unsigned(step,16);
+				ph<=to_integer(nph);
+				jph:=unsigned(signed(nph)+to_signed(rnd,16));
 				if(jph<wid)then
 					phlow<='1';
 				else

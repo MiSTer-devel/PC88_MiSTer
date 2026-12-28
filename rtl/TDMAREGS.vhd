@@ -136,6 +136,9 @@ signal	lDMAREQ	:std_logic_vector(1 downto 0);
 -- the TC byte (TCR: already set in this row, not again at its end, except for channel 3's own TC there).
 signal	MID,ALR,RLD,UPW	:std_logic;
 signal	NB		:std_logic_vector(13 downto 0);
+signal	EMB		:std_logic_vector(15 downto 0);	-- MB-CC0-1: CC0 stays below 16639, so bit 15 is its sign
+signal	GBL		:std_logic_vector(15 downto 0);	-- BLEN-CC0-1: CC0 stays below 16639, so bit 15 is its sign
+signal	R3P1	:std_logic_vector(14 downto 0);	-- the channel 3 count plus 1
 signal	TCR		:std_logic;
 signal	IOBUSY	:std_logic;
 constant CH2A	:integer	:=conv_integer(unsigned(ADRTOP(2 downto 0)));
@@ -147,22 +150,25 @@ begin
 	STSEL<='1' when ADR=ADRCMD else '0';
 	CHNO<=conv_integer(unsigned(ADR(2 downto 0)));
 	-- During a row the address and count read back as they move
-	MID<='1' when unsigned(BLEN)/=0 and unsigned(CC0)<unsigned(BLEN)-1 else '0';
-	ALR<='1' when MID='1' and MAL='1' and unsigned(CHREG(CH2C+2)(13 downto 0))>=unsigned(BLEN)-unsigned(CC0)-2 else '0';
-	RLD<='1' when ALR='1' and unsigned(MB)>unsigned(CC0)+1 else '0';
+	GBL<=unsigned(std_logic_vector'("00000000" & BLEN))-unsigned(std_logic_vector'('0' & CC0))-1;
+	R3P1<=unsigned('0' & CHREG(CH2C+2)(13 downto 0))+1;
+	MID<='1' when unsigned(BLEN)/=0 and GBL(15)='0' and unsigned(GBL)/=0 else '0';
+	ALR<='1' when MID='1' and MAL='1' and unsigned(R3P1)>=unsigned(GBL(14 downto 0)) else '0';
+	EMB<=unsigned(std_logic_vector'("00000000" & MB))-unsigned(std_logic_vector'('0' & CC0))-1;
+	RLD<='1' when ALR='1' and EMB(15)='0' and unsigned(EMB)/=0 else '0';
 	-- (BUSY: a row that ends with MB still at CC0+1 must not leave UPDATE set until the next row)
-	UPW<='1' when ALR='1' and BUSY='1' and unsigned(MB)=unsigned(CC0)+1 else '0';
-	NB<=unsigned(std_logic_vector'("000000" & MB))-unsigned(CCL)-1;
+	UPW<='1' when ALR='1' and BUSY='1' and unsigned(EMB)=0 else '0';
+	NB<=EMB(13 downto 0);
 	CCL<=CC0(13 downto 0);
 	-- The count as it has run down in this row (before TC, or past it without autoload or stop)
-	CUC<=unsigned(CCL)-unsigned(MB);
-	PTC<='1' when ALR='1' and unsigned(MB)>unsigned(CC0) else '0';
+	CUC<=not NB;	-- CCL-MB = -(MB-CCL-1)-1 in 14 bits
+	PTC<='1' when ALR='1' and EMB(15)='0' else '0';
 	RNC<=unsigned(CHREG(CH2C+2)(13 downto 0))-unsigned(NB) when PTC='1' else CUC;
 	CUR<=unsigned(CHREG(CH2A+2))+unsigned(NB) when RLD='1' else unsigned(SEGA)+(unsigned(MB)-unsigned(M0A));
 	CHDAT<=	CUR						when CHNO=CH2A and BUSY='1' else
 			CA						when CHNO=CH2A else
 			-- (without autoload or stop the count runs on past TC and wraps: fhp6 TW)
-			CM & CUC				when CHNO=CH2C and BUSY='1' and (unsigned(MB)<=unsigned(CC0) or (MAL='0' and MTCS='0')) else
+			CM & CUC				when CHNO=CH2C and BUSY='1' and (EMB(15)='1' or (MAL='0' and MTCS='0')) else
 			CHREG(CH2C+2)(15 downto 14) & std_logic_vector'(unsigned(CHREG(CH2C+2)(13 downto 0))-unsigned(NB))	when CHNO=CH2C and BUSY='1' and RLD='1' else
 			CM & "11111111111111"	when CHNO=CH2C and BUSY='1' else
 			CM & CC					when CHNO=CH2C else
@@ -177,7 +183,7 @@ begin
 	DMNXA<=CHREG(CH2A+2) when UPD='1' else CA;
 	DMNXR<=unsigned('0' & CHREG(CH2C+2)(13 downto 0))+1 when UPD='1' else unsigned('0' & CC)+1;
 	DMRLA<=CHREG(CH2A+2);
-	DMRLR<=unsigned('0' & CHREG(CH2C+2)(13 downto 0))+1;
+	DMRLR<=R3P1;
 	DMWE<=WEC;
 	DMSPL<=SPT;
 	DMSPM<=SPM;
@@ -435,17 +441,17 @@ begin
 				tc1:=false;
 				if(MEN2='1' and STP='0')then
 					-- TC inside the row with autoload: the rest of the row comes from channel 3 (FH)
-					if(unsigned(CC0)<unsigned(BLEN)-1 and MAL='1' and unsigned(CHREG(CH2C+2)(13 downto 0))>=unsigned(BLEN)-unsigned(CC0)-1)then
-						nca:=unsigned(CHREG(CH2A+2))+(unsigned(BLEN)-unsigned(CC0)-1);
-						ncc:=unsigned(CHREG(CH2C+2)(13 downto 0))-(unsigned(BLEN)-unsigned(CCL)-1);
+					if(MID='1' and MAL='1' and unsigned(CHREG(CH2C+2)(13 downto 0))>=unsigned(GBL(13 downto 0)))then
+						nca:=unsigned(CHREG(CH2A+2))+unsigned(GBL(7 downto 0));
+						ncc:=unsigned(CHREG(CH2C+2)(13 downto 0))-unsigned(GBL(7 downto 0));
 						ncm:=CHREG(CH2C+2)(15 downto 14);
 						tc1:=true;
 						if(TCR='0')then
 							TC2<='1';
 						end if;
-					elsif(unsigned(CC0)<unsigned(BLEN)-1 and MAL='1' and unsigned(CHREG(CH2C+2)(13 downto 0))=unsigned(BLEN)-unsigned(CC0)-2)then
+					elsif(MID='1' and MAL='1' and unsigned(R3P1)=unsigned(GBL(14 downto 0)))then
 						-- channel 3 runs out at the end of the row too
-						nca:=unsigned(CHREG(CH2A+2))+(unsigned(BLEN)-unsigned(CC0)-1);
+						nca:=unsigned(CHREG(CH2A+2))+unsigned(GBL(7 downto 0));
 						ncc:=(others=>'1');
 						ncm:=CHREG(CH2C+2)(15 downto 14);
 						TC2<='1';
@@ -458,13 +464,13 @@ begin
 						if(TCR='0')then
 							TC2<='1';
 						end if;
-					elsif(unsigned(CC0)<unsigned(BLEN))then
+					elsif(GBL(15)='0')then
 						nca:=unsigned(CA0)+unsigned(CC0)+1;
 						ncc:=(others=>'1');
 						if(TCR='0')then
 							TC2<='1';
 						end if;
-						rend:=unsigned(CC0)=unsigned(BLEN)-1;
+						rend:=unsigned(GBL)=0;
 						if(MAL='1')then
 							UPD<='1';
 						elsif(MTCS='1')then
