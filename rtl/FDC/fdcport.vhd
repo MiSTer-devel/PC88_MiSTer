@@ -44,7 +44,19 @@ port(
 	fINTEV	:in std_logic;
 
 	fclk	:in std_logic;
-	frstn	:in std_logic	--released on fclk
+	frstn	:in std_logic;	--released on fclk
+
+	--Save and restore: while HOLD is '1' every register keeps its value. REGC is the cclk side,
+	--from bit 0: intb, iset, tcl, tcpend, the port's cclk side (25), ints' side B (9), tcs' side A
+	--(8); REGF the fclk side: ipend, the port's fclk side (24), ints' side A (8), tcs' side B (9).
+	--DIRSetC and DIRSetF load them back.
+	HOLD	:in std_logic	:='0';
+	REGC	:out std_logic_vector(45 downto 0);
+	DIRSetC	:in std_logic	:='0';
+	DIRC	:in std_logic_vector(45 downto 0)	:=(others=>'0');
+	REGF	:out std_logic_vector(41 downto 0);
+	DIRSetF	:in std_logic	:='0';
+	DIRF	:in std_logic_vector(41 downto 0)	:=(others=>'0')
 );
 end fdcport;
 
@@ -80,7 +92,15 @@ port(
 	f_busy	:in std_logic;
 
 	fclk	:in std_logic;
-	frstn	:in std_logic
+	frstn	:in std_logic;
+
+	HOLD	:in std_logic	:='0';
+	REGC	:out std_logic_vector(AW+2*DW+7 downto 0);
+	DIRSetC	:in std_logic	:='0';
+	DIRC	:in std_logic_vector(AW+2*DW+7 downto 0)	:=(others=>'0');
+	REGF	:out std_logic_vector(AW+2*DW+6 downto 0);
+	DIRSetF	:in std_logic	:='0';
+	DIRF	:in std_logic_vector(AW+2*DW+6 downto 0)	:=(others=>'0')
 );
 end component;
 
@@ -102,7 +122,15 @@ port(
 	b_data	:out std_logic_vector(AW-1 downto 0);
 	b_rdata	:in std_logic_vector(BW-1 downto 0);
 	b_clk	:in std_logic;
-	b_rstn	:in std_logic
+	b_rstn	:in std_logic;
+
+	HOLD	:in std_logic	:='0';
+	REGA	:out std_logic_vector(AW+BW+5 downto 0);
+	DIRSetA	:in std_logic	:='0';
+	DIRA	:in std_logic_vector(AW+BW+5 downto 0)	:=(others=>'0');
+	REGB	:out std_logic_vector(AW+BW+6 downto 0);
+	DIRSetB	:in std_logic	:='0';
+	DIRB	:in std_logic_vector(AW+BW+6 downto 0)	:=(others=>'0')
 );
 end component;
 
@@ -145,7 +173,15 @@ begin
 		f_busy	=>'0',
 
 		fclk	=>fclk,
-		frstn	=>frstn
+		frstn	=>frstn,
+
+		HOLD	=>HOLD,
+		REGC	=>REGC(28 downto 4),
+		DIRSetC	=>DIRSetC,
+		DIRC	=>DIRC(28 downto 4),
+		REGF	=>REGF(24 downto 1),
+		DIRSetF	=>DIRSetF,
+		DIRF	=>DIRF(24 downto 1)
 	);
 
 	--End of an access to the data register, seen on this ce.
@@ -163,10 +199,14 @@ begin
 		if(frstn='0')then
 			ipend<='0';
 		elsif(fclk' event and fclk='1')then
-			if(ipend='1' and ibusy='0')then
-				ipend<=fINTEV;
-			elsif(fINTEV='1')then
-				ipend<='1';
+			if(DIRSetF='1')then
+				ipend<=DIRF(0);
+			elsif(HOLD='0')then
+				if(ipend='1' and ibusy='0')then
+					ipend<=fINTEV;
+				elsif(fINTEV='1')then
+					ipend<='1';
+				end if;
 			end if;
 		end if;
 	end process;
@@ -184,7 +224,15 @@ begin
 		b_data	=>open,
 		b_rdata	=>"0",
 		b_clk	=>cclk,
-		b_rstn	=>crstn
+		b_rstn	=>crstn,
+
+		HOLD	=>HOLD,
+		REGA	=>REGF(32 downto 25),
+		DIRSetA	=>DIRSetF,
+		DIRA	=>DIRF(32 downto 25),
+		REGB	=>REGC(37 downto 29),
+		DIRSetB	=>DIRSetC,
+		DIRB	=>DIRC(37 downto 29)
 	);
 
 	process(cclk,crstn)begin
@@ -192,6 +240,10 @@ begin
 			intb<='0';
 			iset<='0';
 		elsif(cclk' event and cclk='1')then
+		 if(DIRSetC='1')then
+			intb<=DIRC(0);
+			iset<=DIRC(1);
+		 elsif(HOLD='0')then
 			if(ce='1')then
 				if(iset='1' or iev='1')then
 					intb<='1';
@@ -202,6 +254,7 @@ begin
 			elsif(iev='1')then
 				iset<='1';
 			end if;
+		 end if;
 		end if;
 	end process;
 
@@ -213,11 +266,16 @@ begin
 			tcl<='0';
 			tcpend<='0';
 		elsif(cclk' event and cclk='1')then
-			tcl<=TC;
-			if(tcpend='1' and tcbusy='0')then
-				tcpend<=TC and not tcl;
-			elsif(TC='1' and tcl='0')then
-				tcpend<='1';
+			if(DIRSetC='1')then
+				tcl<=DIRC(2);
+				tcpend<=DIRC(3);
+			elsif(HOLD='0')then
+				tcl<=TC;
+				if(tcpend='1' and tcbusy='0')then
+					tcpend<=TC and not tcl;
+				elsif(TC='1' and tcl='0')then
+					tcpend<='1';
+				end if;
 			end if;
 		end if;
 	end process;
@@ -235,7 +293,18 @@ begin
 		b_data	=>open,
 		b_rdata	=>"0",
 		b_clk	=>fclk,
-		b_rstn	=>frstn
+		b_rstn	=>frstn,
+
+		HOLD	=>HOLD,
+		REGA	=>REGC(45 downto 38),
+		DIRSetA	=>DIRSetC,
+		DIRA	=>DIRC(45 downto 38),
+		REGB	=>REGF(41 downto 33),
+		DIRSetB	=>DIRSetF,
+		DIRB	=>DIRF(41 downto 33)
 	);
+
+	REGC(3 downto 0)<=tcpend & tcl & iset & intb;
+	REGF(0)<=ipend;
 
 end rtl;

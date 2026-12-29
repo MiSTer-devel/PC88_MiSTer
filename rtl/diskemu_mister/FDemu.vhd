@@ -40,7 +40,16 @@ port(
 	siden	:in std_logic;		--pin32
 
 	clk		:in std_logic;
-	rstn	:in std_logic
+	rstn	:in std_logic;
+
+	-- save and restore: while HOLD is '1' every register keeps its value; REG has them all
+	-- (the layout is in REG<= below), and DIRSet loads DIR back. Not so for l1fdenable and fdenbl0 to 3:
+	-- they follow fdenable and USEL also while HOLD is '1' (so load the FDC, which drives USEL, first)
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(1068-1 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(1068-1 downto 0)	:=(others=>'0');
+	WRIDLE	:out std_logic	-- nothing of a write left to put in the image: a save or a load waits for it
 );
 end FDemu;
 
@@ -146,6 +155,7 @@ signal	SYNCS	:integer	range 0 to 15;
 signal	GAPDAT	:std_logic_vector(7 downto 0);
 signal	GSDAT	:std_logic_vector(7 downto 0);
 signal	GSwrite	:std_logic;
+signal	gsidle	:std_logic;
 constant extcount	:integer	:=(sysclk*WR_WIDTH)/1000000;
 
 type wrstate_t is(
@@ -194,7 +204,12 @@ port(
 	
 	sft		:in std_logic;
 	clk		:in std_logic;
-	rstn	:in std_logic
+	rstn	:in std_logic;
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(67-1 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(67-1 downto 0)	:=(others=>'0');
+	QUIET	:out std_logic
 );
 end component;
 
@@ -214,7 +229,12 @@ port(
 	
 	sft		:in std_logic;
 	clk		:in std_logic;
-	rstn	:in std_logic
+	rstn	:in std_logic;
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(67-1 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(67-1 downto 0)	:=(others=>'0');
+	QUIET	:out std_logic
 );
 end component;
 
@@ -240,7 +260,11 @@ port(
 	curlen	:out integer range 0 to bwidth*2;
 	
 	clk		:in std_logic;
-	rstn	:in std_logic
+	rstn	:in std_logic;
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(180-1 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(180-1 downto 0)	:=(others=>'0')
 );
 end component;
 
@@ -264,7 +288,11 @@ port(
 	curlen	:out integer range 0 to bwidth*2;
 	
 	clk		:in std_logic;
-	rstn	:in std_logic
+	rstn	:in std_logic;
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(180-1 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(180-1 downto 0)	:=(others=>'0')
 );
 end component;
 
@@ -277,7 +305,11 @@ port(
 	sft		:out std_logic;
 	
 	clk		:in std_logic;
-	rstn	:in std_logic
+	rstn	:in std_logic;
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(32-1 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(32-1 downto 0)	:=(others=>'0')
 );
 end component;
 
@@ -292,7 +324,11 @@ port(
 	signout	:out std_logic;
 	
 	clk		:in std_logic;
-	rstn	:in std_logic
+	rstn	:in std_logic;
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(32-1 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(32-1 downto 0)	:=(others=>'0')
 );
 end component;
 
@@ -311,11 +347,28 @@ port(
 	MKDONE		:in std_logic	:='1';
 	
 	clk		:in std_logic;
-	rstn		:in std_logic
+	rstn		:in std_logic;
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(46-1 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(46-1 downto 0)	:=(others=>'0');
+	SSIDLE	:out std_logic
 );
 end component;
 
+signal	ramwr_ss	:std_logic;	-- ramwr, read back by the save and restore
+signal	ramwdat_ss	:std_logic_vector(15 downto 0);	-- ramwdat, read back by the save and restore
+signal	wrote_ss	:std_logic_vector(3 downto 0);	-- wrote, read back by the save and restore
+signal	lREADY_ss	:std_logic;	-- a copy of the variable lREADY, for the save
+signal	lWRENn_ss	:std_logic;	-- a copy of the variable lWRENn, for the save
+signal	mwait_ss	:integer range 0 to 3;	-- a copy of the variable mwait, for the save
+signal	lSTEPn_ss	:std_logic;	-- a copy of the variable lSTEPn, for the save
+signal	lSTEPn_ss2	:std_logic;	-- a copy of the variable lSTEPn, for the save
 begin
+	ramwr<=ramwr_ss;
+	ramwdat<=ramwdat_ss;
+	wrote<=wrote_ss;
+
 	process(clk,rstn)begin
 		if(rstn='0')then
 			fdmode0<="00";
@@ -348,6 +401,18 @@ begin
 				when others =>
 				end case;
 			end if;
+					-- save and restore: last, so this wins
+			if(DIRSet='1')then
+				fdmode0<=DIR(1 downto 0);
+				fdmode1<=DIR(3 downto 2);
+				fdmode2<=DIR(5 downto 4);
+				fdmode3<=DIR(7 downto 6);
+			elsif(HOLD='1')then
+				fdmode0<=fdmode0;
+				fdmode1<=fdmode1;
+				fdmode2<=fdmode2;
+				fdmode3<=fdmode3;
+			end if;
 		end if;
 	end process;
 	process(clk,rstn)begin
@@ -369,6 +434,15 @@ begin
 				fdenbl3<=l1fdenable(3);
 			when others =>
 			end case;
+					-- save and restore: last, so this wins (it runs on while HOLD is '1': a load may select
+					-- the other drive, and txenable, a part of tsel, must be right before the disk turns on)
+			if(DIRSet='1')then
+				fdenbl0<=DIR(8);
+				fdenbl1<=DIR(9);
+				fdenbl2<=DIR(10);
+				fdenbl3<=DIR(11);
+				l1fdenable<=DIR(15 downto 12);
+			end if;
 		end if;	
 	end process;
 	
@@ -426,6 +500,12 @@ begin
 					txwr<='1';
 				end if;
 			end if;
+					-- save and restore: last, so this wins
+			if(DIRSet='1')then
+				txwr<=DIR(16);
+			elsif(HOLD='1')then
+				txwr<=txwr;
+			end if;
 		end if;
 	end process;
 	
@@ -465,6 +545,18 @@ begin
 				end if;
 			elsif(tsel/=ltsel)then
 				tpos<=curpos;
+			end if;
+					-- save and restore: last, so this wins
+			if(DIRSet='1')then
+				curpos<=DIR(30 downto 17);
+				tpos<=DIR(44 downto 31);
+				ltsel<=DIR(55 downto 45);
+				rebase<=DIR(56);
+			elsif(HOLD='1')then
+				curpos<=curpos;
+				tpos<=tpos;
+				ltsel<=ltsel;
+				rebase<=rebase;
 			end if;
 		end if;
 	end process;
@@ -527,8 +619,8 @@ begin
 	-- data rate follow sysclk exactly
 	bitlenrf<=	cellf4000	when selfdmode(1)='0' else cellf2000;
 	bitlenrm<=	cellf2000	when selfdmode(1)='0' else cellf1000;
-	wsftfm	:sftfrac generic map(cellf4000) port map(bitlenrf,modsftfm,clk,rstn);
-	wsftmfm	:sftfrac generic map(cellf4000) port map(bitlenrm,modsftmfm,clk,rstn);
+	wsftfm	:sftfrac generic map(cellf4000) port map(bitlenrf,modsftfm,clk,rstn,HOLD=>HOLD,REG=>REG(463 downto 432),DIRSet=>DIRSet,DIR=>DIR(463 downto 432));
+	wsftmfm	:sftfrac generic map(cellf4000) port map(bitlenrm,modsftmfm,clk,rstn,HOLD=>HOLD,REG=>REG(495 downto 464),DIRSet=>DIRSet,DIR=>DIR(495 downto 464));
 	
 	fmtx	:fmmod port map(
 		txdat	=>txdat,
@@ -548,7 +640,7 @@ begin
 		sft		=>modsftfm,
 		clk		=>clk,
 		rstn	=>rstn
-	);
+	,HOLD=>HOLD,REG=>REG(562 downto 496),DIRSet=>DIRSet,DIR=>DIR(562 downto 496));
 	
 	mfmtx	:mfmmod port map(
 		txdat	=>txdat,
@@ -566,10 +658,10 @@ begin
 		sft		=>modsftmfm,
 		clk		=>clk,
 		rstn	=>rstn
-	);
+	,HOLD=>HOLD,REG=>REG(629 downto 563),DIRSet=>DIRSet,DIR=>DIR(629 downto 563));
 	txemp<=fmtxemp and mfmtxemp;
 	txwrbit<=fmwrbit or mfmwrbit;
-	wdatext	:signext generic map(extcount) port map(extcount,txwrbit,txwrbitex,clk,rstn);
+	wdatext	:signext generic map(extcount) port map(extcount,txwrbit,txwrbitex,clk,rstn,HOLD=>HOLD,REG=>REG(661 downto 630),DIRSet=>DIRSet,DIR=>DIR(661 downto 630));
 	
 	RDBITn<='1' when nodata='1' or MOTOR='0' else not txwrbitex;
 	
@@ -585,6 +677,8 @@ begin
 		if(rstn='0')then
 			lREADY:='0';
 			lWRENn:='1';
+			lREADY_ss<='0';
+			lWRENn_ss<='1';
 			fmdeminit<='0';
 			mfmdeminit<='0';
 		elsif(clk' event and clk='1')then
@@ -599,6 +693,20 @@ begin
 			end if;
 			lREADY:=MOTOR;
 			lWRENn:=WRENn;
+					-- save and restore: last, so this wins
+			if(DIRSet='1')then
+				fmdeminit<=DIR(57);
+				mfmdeminit<=DIR(58);
+				lREADY:=DIR(59);
+				lWRENn:=DIR(60);
+			elsif(HOLD='1')then
+				fmdeminit<=fmdeminit;
+				mfmdeminit<=mfmdeminit;
+				lREADY:=lREADY_ss;
+				lWRENn:=lWRENn_ss;
+			end if;
+			lREADY_ss<=lREADY;
+			lWRENn_ss<=lWRENn;
 		end if;
 	end process;
 	
@@ -621,7 +729,7 @@ begin
 		
 		clk		=>clk,
 		rstn	=>rstn
-	);
+	,HOLD=>HOLD,REG=>REG(841 downto 662),DIRSet=>DIRSet,DIR=>DIR(841 downto 662));
 
 	mfmrx	:mfmdem generic map(maxbwidth/2)port map(
 		bitlen	=>bitlenw/2,
@@ -640,7 +748,7 @@ begin
 		
 		clk		=>clk,
 		rstn	=>rstn
-	);
+	,HOLD=>HOLD,REG=>REG(1021 downto 842),DIRSet=>DIRSet,DIR=>DIR(1021 downto 842));
 	
 	GAPS<=	4 when WRMFM='0' else 8;
 	SYNCS<=	6 when WRMFM='0' else 12;
@@ -661,16 +769,19 @@ begin
 		
 		clk		=>clk,
 		rstn	=>rstn
-	);
+	,HOLD=>HOLD,REG=>REG(1067 downto 1022),DIRSet=>DIRSet,DIR=>DIR(1067 downto 1022),SSIDLE=>gsidle);
+	-- (a mark, its write and MKDONE follow each other with no clock between, so none of them now is the end)
+	WRIDLE<='1' when gsidle='1' and rxwr='0' and rxed='0' and wrstate=ws_idle else '0';
 	
 	
 	process(clk,rstn)
 	variable mwait		:integer range 0 to 3;
 	begin
 		if(rstn='0')then
-			ramwr<='0';
+			ramwr_ss<='0';
 			rxed<='0';
 			mwait:=0;
+			mwait_ss<=0;
 			wrstate<=ws_idle;
 		elsif(clk' event and clk='1')then
 			rxed<='0';
@@ -678,7 +789,7 @@ begin
 			when ws_idle =>
 			if(rxwr='1')then
 					if(ramwait='0')then
-				ramwr<='1';
+				ramwr_ss<='1';
 				mwait:=3;
 						wrstate<=ws_write;
 					else
@@ -687,7 +798,7 @@ begin
 				end if;
 			when ws_ramwait =>
 				if(ramwait='0')then
-					ramwr<='1';
+					ramwr_ss<='1';
 					mwait:=3;
 					wrstate<=ws_write;
 				end if;
@@ -695,13 +806,26 @@ begin
 				if(mwait>0)then
 					mwait:=mwait-1;
 				elsif(ramwait='0')then
-					ramwr<='0';
+					ramwr_ss<='0';
 					rxed<='1';
 					wrstate<=ws_idle;
 			end if;
 			when others =>
 				wrstate<=ws_idle;
 			end case;
+					-- save and restore: last, so this wins
+			if(DIRSet='1')then
+				ramwr_ss<=DIR(61);
+				rxed<=DIR(62);
+				case conv_integer(unsigned(DIR(64 downto 63))) is when 1 => wrstate<=ws_ramwait; when 2 => wrstate<=ws_write; when others => wrstate<=ws_idle; end case;
+				if(conv_integer(unsigned(DIR(95 downto 65)))>(3)-(0))then mwait:=0; else mwait:=conv_integer(unsigned(DIR(95 downto 65)))+(0); end if;
+			elsif(HOLD='1')then
+				ramwr_ss<=ramwr_ss;
+				rxed<=rxed;
+				wrstate<=wrstate;
+				mwait:=mwait_ss;
+			end if;
+			mwait_ss<=mwait;
 		end if;
 	end process;
 			
@@ -709,40 +833,50 @@ begin
 	process(clk,rstn)
 	begin
 		if(rstn='0')then
-			ramwdat<=(others=>'0');
+			ramwdat_ss<=(others=>'0');
 			rxwr<='0';
-			wrote<=(others=>'0');
+			wrote_ss<=(others=>'0');
 		elsif(clk' event and clk='1')then
 			rxwr<='0';
-			wrote<=(others=>'0');
+			wrote_ss<=(others=>'0');
 			if(wprot(conv_integer(USEL))='0')then
 				if(WRMFM='0')then
 					if(fmmf8det='1' or fmmfbdet='1' or fmmfcdet='1' or fmmfedet='1' or fmrxed='1' or GSwrite='1')then
 						if(fmmf8det='1' or fmmfbdet='1' or fmmfcdet='1' or fmmfedet='1')then
-							ramwdat<=x"05" & fmrxdat;
+							ramwdat_ss<=x"05" & fmrxdat;
 						elsif(fmrxed='1')then
-							ramwdat<=x"04" & fmrxdat;
+							ramwdat_ss<=x"04" & fmrxdat;
 						end if;
 						if(GSwrite='1')then
-							ramwdat<=x"04" & GSDAT;
+							ramwdat_ss<=x"04" & GSDAT;
 						end if;
 						rxwr<='1';
-						wrote(conv_integer(USEL))<='1';
+						wrote_ss(conv_integer(USEL))<='1';
 					end if;
 				else
 					if(mfmma1det='1' or mfmmc2det='1' or mfmrxed='1' or GSwrite='1')then
 						if(mfmma1det='1' or mfmmc2det='1')then
-							ramwdat<=x"07" & mfmrxdat;
+							ramwdat_ss<=x"07" & mfmrxdat;
 						elsif(mfmrxed='1')then
-							ramwdat<=x"06" & mfmrxdat;
+							ramwdat_ss<=x"06" & mfmrxdat;
 						end if;
 						if(GSwrite='1')then
-							ramwdat<=x"06" & GSDAT;
+							ramwdat_ss<=x"06" & GSDAT;
 						end if;
 						rxwr<='1';
-						wrote(conv_integer(USEL))<='1';
+						wrote_ss(conv_integer(USEL))<='1';
 					end if;
 				end if;
+			end if;
+					-- save and restore: last, so this wins
+			if(DIRSet='1')then
+				ramwdat_ss<=DIR(111 downto 96);
+				rxwr<=DIR(112);
+				wrote_ss<=DIR(116 downto 113);
+			elsif(HOLD='1')then
+				ramwdat_ss<=ramwdat_ss;
+				rxwr<=rxwr;
+				wrote_ss<=wrote_ss;
 			end if;
 		end if;
 	end process;
@@ -800,6 +934,7 @@ begin
 			curtrack3<=(others=>'0');
 			ldstep<=(others=>'0');
 			lSTEPn:='1';
+			lSTEPn_ss<='1';
 		elsif(clk' event and clk='1')then
 			if(lSTEPn='1' and STEPn='0')then
 				stp:='1';
@@ -828,6 +963,23 @@ begin
 			end if;
 			ldstep<=dstep;
 			lSTEPn:=STEPn;
+					-- save and restore: last, so this wins
+			if(DIRSet='1')then
+				curtrack0<=DIR(123 downto 117);
+				curtrack1<=DIR(130 downto 124);
+				curtrack2<=DIR(137 downto 131);
+				curtrack3<=DIR(144 downto 138);
+				ldstep<=DIR(148 downto 145);
+				lSTEPn:=DIR(149);
+			elsif(HOLD='1')then
+				curtrack0<=curtrack0;
+				curtrack1<=curtrack1;
+				curtrack2<=curtrack2;
+				curtrack3<=curtrack3;
+				ldstep<=ldstep;
+				lSTEPn:=lSTEPn_ss;
+			end if;
+			lSTEPn_ss<=lSTEPn;
 		end if;
 	end process;
 	
@@ -839,6 +991,7 @@ begin
 			xstop<=(others=>0);
 			tcnt<=0;
 			lSTEPn:='1';
+			lSTEPn_ss2<='1';
 		elsif(clk' event and clk='1')then
 			if(tcnt=sysclk/10-1)then
 				tcnt<=0;
@@ -860,6 +1013,20 @@ begin
 				end if;
 			end loop;
 			lSTEPn:=STEPn;
+					-- save and restore: last, so this wins
+			if(DIRSet='1')then
+				if(conv_integer(unsigned(DIR(150+0*31+31-1 downto 150+0*31)))>(settletime)-(0))then settle(0)<=0; else settle(0)<=conv_integer(unsigned(DIR(150+0*31+31-1 downto 150+0*31)))+(0); end if; if(conv_integer(unsigned(DIR(150+1*31+31-1 downto 150+1*31)))>(settletime)-(0))then settle(1)<=0; else settle(1)<=conv_integer(unsigned(DIR(150+1*31+31-1 downto 150+1*31)))+(0); end if; if(conv_integer(unsigned(DIR(150+2*31+31-1 downto 150+2*31)))>(settletime)-(0))then settle(2)<=0; else settle(2)<=conv_integer(unsigned(DIR(150+2*31+31-1 downto 150+2*31)))+(0); end if; if(conv_integer(unsigned(DIR(150+3*31+31-1 downto 150+3*31)))>(settletime)-(0))then settle(3)<=0; else settle(3)<=conv_integer(unsigned(DIR(150+3*31+31-1 downto 150+3*31)))+(0); end if;
+				if(conv_integer(unsigned(DIR(274+0*31+31-1 downto 274+0*31)))>(xstopmax)-(0))then xstop(0)<=0; else xstop(0)<=conv_integer(unsigned(DIR(274+0*31+31-1 downto 274+0*31)))+(0); end if; if(conv_integer(unsigned(DIR(274+1*31+31-1 downto 274+1*31)))>(xstopmax)-(0))then xstop(1)<=0; else xstop(1)<=conv_integer(unsigned(DIR(274+1*31+31-1 downto 274+1*31)))+(0); end if; if(conv_integer(unsigned(DIR(274+2*31+31-1 downto 274+2*31)))>(xstopmax)-(0))then xstop(2)<=0; else xstop(2)<=conv_integer(unsigned(DIR(274+2*31+31-1 downto 274+2*31)))+(0); end if; if(conv_integer(unsigned(DIR(274+3*31+31-1 downto 274+3*31)))>(xstopmax)-(0))then xstop(3)<=0; else xstop(3)<=conv_integer(unsigned(DIR(274+3*31+31-1 downto 274+3*31)))+(0); end if;
+				if(conv_integer(unsigned(DIR(428 downto 398)))>(sysclk/10-1)-(0))then tcnt<=0; else tcnt<=conv_integer(unsigned(DIR(428 downto 398)))+(0); end if;
+				-- the edge detector of the process above takes STEPn from the same reset: load its bit
+				lSTEPn:=DIR(149);
+			elsif(HOLD='1')then
+				settle<=settle;
+				xstop<=xstop;
+				tcnt<=tcnt;
+				lSTEPn:=lSTEPn_ss;
+			end if;
+			lSTEPn_ss2<=lSTEPn;
 		end if;
 	end process;
 	settlex<=settle(conv_integer(USEL));
@@ -886,6 +1053,14 @@ begin
 			else
 				lidxz<='0';
 			end if;
+					-- save and restore: last, so this wins
+			if(DIRSet='1')then
+				idxmask<=DIR(430);
+				lidxz<=DIR(431);
+			elsif(HOLD='1')then
+				idxmask<=idxmask;
+				lidxz<=lidxz;
+			end if;
 		end if;
 	end process;
 	
@@ -901,4 +1076,41 @@ begin
 				(others=>'1');
 	ramaddr<=USEL & curtrack & not siden & curpos;
 	
+	REG(431+1-1 downto 0)<=lidxz &
+		idxmask &
+		lSTEPn_ss2 &
+		conv_std_logic_vector(tcnt-(0),31) &
+		conv_std_logic_vector(xstop(3)-(0),31) & conv_std_logic_vector(xstop(2)-(0),31) & conv_std_logic_vector(xstop(1)-(0),31) & conv_std_logic_vector(xstop(0)-(0),31) &
+		conv_std_logic_vector(settle(3)-(0),31) & conv_std_logic_vector(settle(2)-(0),31) & conv_std_logic_vector(settle(1)-(0),31) & conv_std_logic_vector(settle(0)-(0),31) &
+		lSTEPn_ss &
+		ldstep &
+		curtrack3 &
+		curtrack2 &
+		curtrack1 &
+		curtrack0 &
+		wrote_ss &
+		rxwr &
+		ramwdat_ss &
+		conv_std_logic_vector(mwait_ss-(0),31) &
+		conv_std_logic_vector(wrstate_t'pos(wrstate),2) &
+		rxed &
+		ramwr_ss &
+		lWRENn_ss &
+		lREADY_ss &
+		mfmdeminit &
+		fmdeminit &
+		rebase &
+		ltsel &
+		tpos &
+		curpos &
+		txwr &
+		l1fdenable &
+		fdenbl3 &
+		fdenbl2 &
+		fdenbl1 &
+		fdenbl0 &
+		fdmode3 &
+		fdmode2 &
+		fdmode1 &
+		fdmode0;
 end rtl;

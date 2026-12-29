@@ -16,7 +16,12 @@ port(
 	
 	cpuclk	:in std_logic;
 	rstn	:in std_logic;
-	ce		:in std_logic := '1'
+	ce		:in std_logic := '1';
+	--Save and restore (it moves only on ce, which stops while the machine is frozen): REG is
+	--inta, and DIRSet loads DIR back.
+	REG		:out std_logic_vector(0 downto 0);
+	DIRSet	:in std_logic := '0';
+	DIR		:in std_logic_vector(0 downto 0) := "0"
 );
 end INTSUB;
 
@@ -29,7 +34,9 @@ begin
 		if(rstn='0')then
 			inta<='0';
 		elsif(cpuclk' event and cpuclk='1')then
-			if(ce='1')then
+			if(DIRSet='1')then
+				inta<=DIR(0);
+			elsif(ce='1')then
 				if(IORQn='1')then
 					inta<='0';
 				elsif(M1n='0')then
@@ -44,6 +51,7 @@ begin
 	-- M1 and IORQ overlap only during an acknowledge, so ordinary I/O is unaffected.
 	DATOE<='1' when IORQn='0' and RDn='1' and WRn='1' and (M1n='0' or inta='1') else '0';
 	DATOUT<=x"f3";	--di
+	REG(0)<=inta;
 		
 end rtl;
 						

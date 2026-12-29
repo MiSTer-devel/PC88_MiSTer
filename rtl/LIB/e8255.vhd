@@ -30,7 +30,15 @@ port(
 	
 	clk		:in std_logic;
 	rstn	:in std_logic;
-	ce		:in std_logic := '1'
+	ce		:in std_logic := '1';
+
+	--Save and restore: while HOLD is '1' every register keeps its value, REG shows
+	--them all (from bit 0: DAT_A, DAT_B, DAT_C, ODAT_A, ODAT_B, ODAT_C, the control word, OE_A,
+	--OE_B, OE_CH, OE_CL, lWR), and DIRSet loads DIR back.
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(60 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(60 downto 0)	:=(others=>'0')
 );
 end e8255;
 
@@ -42,7 +50,7 @@ signal	OE_CL	:std_logic;
 signal	ODAT_A	:std_logic_vector(7 downto 0);
 signal	ODAT_B	:std_logic_vector(7 downto 0);
 signal	ODAT_C	:std_logic_vector(7 downto 0);
-signal	REG		:std_logic_vector(7 downto 0);
+signal	CWREG	:std_logic_vector(7 downto 0);
 signal	PA,PB,PC:std_logic_vector(7 downto 0);
 signal	RD		:std_logic;
 signal	WR		:std_logic;
@@ -60,7 +68,7 @@ begin
 			ODAT_A<=(others=>deflogic);
 			ODAT_B<=(others=>deflogic);
 			ODAT_C<=(others=>deflogic);
-			REG<=(others=>'0');
+			CWREG<=(others=>'0');
 			OE_A<='0';
 			OE_B<='0';
 			OE_CH<='0';
@@ -70,7 +78,20 @@ begin
 			DAT_C<=(others=>deflogic);
 			lWR<='0';
 		elsif(clk' event and clk='1')then
-		 if(ce='1')then
+		 if(DIRSet='1')then
+			DAT_A<=DIR(7 downto 0);
+			DAT_B<=DIR(15 downto 8);
+			DAT_C<=DIR(23 downto 16);
+			ODAT_A<=DIR(31 downto 24);
+			ODAT_B<=DIR(39 downto 32);
+			ODAT_C<=DIR(47 downto 40);
+			CWREG<=DIR(55 downto 48);
+			OE_A<=DIR(56);
+			OE_B<=DIR(57);
+			OE_CH<=DIR(58);
+			OE_CL<=DIR(59);
+			lWR<=DIR(60);
+		 elsif(HOLD='0' and ce='1')then
 			lWR<=WR;
 			if(WR='1')then
 				case ADR is
@@ -81,7 +102,7 @@ begin
 				when "10" =>
 					DAT_C<=DATIN;
 				when "11" =>
-					REG<=DATIN;
+					CWREG<=DATIN;
 					if(DATIN(7)='1')then	--mode select
 						-- MODE<=DATIN(6 downto 5);
 						OE_A<=not DATIN(4);
@@ -168,6 +189,8 @@ begin
 			--The control port cannot be read. A real PC-8801FH returns FFh.
 			(others=>'1');
 	DATOE<=RD;
+
+	REG<=lWR & OE_CL & OE_CH & OE_B & OE_A & CWREG & ODAT_C & ODAT_B & ODAT_A & DAT_C & DAT_B & DAT_A;
 	
 end rtl;
 						

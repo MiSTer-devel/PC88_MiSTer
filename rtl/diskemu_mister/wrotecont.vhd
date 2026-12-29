@@ -17,7 +17,14 @@ port(
 	done	:in std_logic;
 	
 	clk		:in std_logic;
-	rstn	:in std_logic
+	rstn	:in std_logic;
+
+	-- save and restore: while HOLD is '1' every register keeps its value; REG has them all
+	-- (the layout is in REG<= below), and DIRSet loads DIR back
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(68-1 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(68-1 downto 0)	:=(others=>'0')
 );
 end wrotecont;
 
@@ -33,7 +40,13 @@ type state_t is (
 );
 signal	state	:state_t;
 
+signal	save_ss	:std_logic_vector(1 downto 0);	-- save, read back by the save and restore
+signal	savepend_ss	:std_logic_vector(1 downto 0);	-- a copy of the variable savepend, for the save
+-- state for the save: st_save0 and st_save1 do the same, so it shows 0 (st_idle) or 1, and 1 or 2 loads as st_save0
+signal	stv		:std_logic_vector(1 downto 0);
 begin
+	save<=save_ss;
+
 	process(clk,rstn)
 	variable savepend	:std_logic_vector(1 downto 0);
 	begin
@@ -41,10 +54,11 @@ begin
 			state<=st_idle;
 			waitcount0<=0;
 			waitcount1<=0;
-			save<="00";
+			save_ss<="00";
 			savepend:="00";
+			savepend_ss<="00";
 		elsif(clk' event and clk='1')then
-			save<="00";
+			save_ss<="00";
 			if(wrgate='1' and usel(0)='1')then
 				waitcount0<=waitlen-1;
 			elsif(waitcount0>0)then
@@ -66,11 +80,11 @@ begin
 			case state is
 			when st_idle =>
 				if(savepend(0)='1')then
-					save(0)<='1';
+					save_ss(0)<='1';
 					savepend(0):='0';
 					state<=st_save0;
 				elsif(savepend(1)='1')then
-					save(1)<='1';
+					save_ss(1)<='1';
 					savepend(1):='0';
 					state<=st_save1;
 				end if;
@@ -81,6 +95,21 @@ begin
 			when others =>
 				state<=st_idle;
 			end case;
+					-- save and restore: last, so this wins
+			if(DIRSet='1')then
+				case conv_integer(unsigned(DIR(1 downto 0))) is when 1 | 2 => state<=st_save0; when others => state<=st_idle; end case;
+				if(conv_integer(unsigned(DIR(32 downto 2)))>(waitlen-1)-(0))then waitcount0<=0; else waitcount0<=conv_integer(unsigned(DIR(32 downto 2)))+(0); end if;
+				if(conv_integer(unsigned(DIR(63 downto 33)))>(waitlen-1)-(0))then waitcount1<=0; else waitcount1<=conv_integer(unsigned(DIR(63 downto 33)))+(0); end if;
+				save_ss<=DIR(65 downto 64);
+				savepend:=DIR(67 downto 66);
+			elsif(HOLD='1')then
+				state<=state;
+				waitcount0<=waitcount0;
+				waitcount1<=waitcount1;
+				save_ss<=save_ss;
+				savepend:=savepend_ss;
+			end if;
+			savepend_ss<=savepend;
 		end if;
 	end process;
 	
@@ -89,4 +118,10 @@ begin
 			'0' when state=st_idle else
 			'1';
 
+	stv<=	"00" when state=st_idle else "01";
+	REG(66+2-1 downto 0)<=savepend_ss &
+		save_ss &
+		conv_std_logic_vector(waitcount1-(0),31) &
+		conv_std_logic_vector(waitcount0-(0),31) &
+		stv;
 end rtl;

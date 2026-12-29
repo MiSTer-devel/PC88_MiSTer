@@ -62,6 +62,8 @@ port(
 	waitn	:out std_logic;
 	taken	:out std_logic;							--the access has been taken
 	hadr	:out std_logic_vector(AW-1 downto 0);	--held address
+	pbusy	:out std_logic;							--BUSYWAIT: a handshake is going ('0' without BUSYWAIT)
+	pacc	:out std_logic;							--the CPU is accessing this port
 
 	cclk	:in std_logic;
 	ce		:in std_logic	:='1';
@@ -76,7 +78,20 @@ port(
 	f_busy	:in std_logic	:='0';
 
 	fclk	:in std_logic;
-	frstn	:in std_logic
+	frstn	:in std_logic;
+
+	--Save and restore: while HOLD is '1' every register keeps its value (both clocks must see it, so it
+	--changes only on an edge they share). REGC is the cclk side,
+	--from bit 0: tkn, pend, req, hrd, ack_l, rdy, the ack synchronizer (s1, s2), hadrb, hwd, rdatb;
+	--REGF the fclk side: req_d, req_dd, rget, ack, crd, the req synchronizer (s1, s2), cadr, cwd,
+	--rhold. DIRSetC and DIRSetF load them back. All zero is the idle state.
+	HOLD	:in std_logic	:='0';
+	REGC	:out std_logic_vector(AW+2*DW+7 downto 0);
+	DIRSetC	:in std_logic	:='0';
+	DIRC	:in std_logic_vector(AW+2*DW+7 downto 0)	:=(others=>'0');
+	REGF	:out std_logic_vector(AW+2*DW+6 downto 0);
+	DIRSetF	:in std_logic	:='0';
+	DIRF	:in std_logic_vector(AW+2*DW+6 downto 0)	:=(others=>'0')
 );
 end cdc_busport;
 
@@ -86,7 +101,12 @@ port(
 	d		:in std_logic;
 	q		:out std_logic;
 
-	clk		:in std_logic
+	clk		:in std_logic;
+
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(1 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(1 downto 0)	:="00"
 );
 end component;
 
@@ -118,6 +138,9 @@ signal	cadr			:std_logic_vector(AW-1 downto 0);
 signal	cwd				:std_logic_vector(DW-1 downto 0);
 signal	drd				:std_logic;
 signal	rhold			:std_logic_vector(DW-1 downto 0);
+signal	acks_reg,reqs_reg	:std_logic_vector(1 downto 0);
+constant	HC	:integer:=8;			--where hadrb starts in REGC
+constant	HF	:integer:=7;			--where cadr starts in REGF
 
 begin
 	acc<=acc_rd or acc_wr;
@@ -132,6 +155,11 @@ begin
 			pend<='0';
 			req<='0';
 		elsif(cclk' event and cclk='1')then
+		 if(DIRSetC='1')then
+			tkn<=DIRC(0);
+			pend<=DIRC(1);
+			req<=DIRC(2);
+		 elsif(HOLD='0')then
 			pend<=take;
 			if(cen='1')then
 				if(acc='0')then
@@ -147,12 +175,17 @@ begin
 			elsif(ack_s='1')then
 				req<='0';
 			end if;
+		 end if;
 		end if;
 	end process;
 
 	process(cclk)begin
 		if(cclk' event and cclk='1')then
-			if(take='1')then
+			if(DIRSetC='1')then
+				hrd<=DIRC(3);
+				hadrb<=DIRC(HC+AW-1 downto HC);
+				hwd<=DIRC(HC+AW+DW-1 downto HC+AW);
+			elsif(HOLD='0' and take='1')then
 				hrd<=acc_rd;
 				hadrb<=adr;
 				hwd<=wdat;
@@ -162,19 +195,26 @@ begin
 
 	taken<=tkn;
 	hadr<=hadrb;
+	pbusy<=busy;
+	pacc<=acc;
 
-	acks	:cdc_sync2 port map(ack,ack_s,cclk);
+	acks	:cdc_sync2 port map(ack,ack_s,cclk,HOLD,acks_reg,DIRSetC,DIRC(7 downto 6));
 
 	process(cclk,crstn)begin
 		if(crstn='0')then
 			ack_l<='0';
 			rdy<='0';
 		elsif(cclk' event and cclk='1')then
-			ack_l<=ack_s;
-			if(acc_rd='0')then
-				rdy<='0';
-			elsif(arise='1' and (tkn='1' or not FAST))then
-				rdy<='1';
+			if(DIRSetC='1')then
+				ack_l<=DIRC(4);
+				rdy<=DIRC(5);
+			elsif(HOLD='0')then
+				ack_l<=ack_s;
+				if(acc_rd='0')then
+					rdy<='0';
+				elsif(arise='1' and (tkn='1' or not FAST))then
+					rdy<='1';
+				end if;
 			end if;
 		end if;
 	end process;
@@ -183,7 +223,9 @@ begin
 
 	process(cclk)begin
 		if(cclk' event and cclk='1')then
-			if(arise='1')then
+			if(DIRSetC='1')then
+				rdatb<=DIRC(HC+AW+2*DW-1 downto HC+AW+DW);
+			elsif(HOLD='0' and arise='1')then
 				rdatb<=rhold;
 			end if;
 		end if;
@@ -200,7 +242,7 @@ begin
 			'1';
 
 	--Device side.
-	reqs	:cdc_sync2 port map(req,req_s,fclk);
+	reqs	:cdc_sync2 port map(req,req_s,fclk,HOLD,reqs_reg,DIRSetF,DIRF(6 downto 5));
 
 	process(fclk,frstn)begin
 		if(frstn='0')then
@@ -209,26 +251,40 @@ begin
 			rget<='0';
 			ack<='0';
 		elsif(fclk' event and fclk='1')then
-			req_d<=req_s;
-			req_dd<=req_d;
-			rget<=sel and (drd or WRACK);
-			if(aset='1')then
-				ack<='1';
-			elsif(req_s='0' and f_busy='0')then
-				ack<='0';
+			if(DIRSetF='1')then
+				req_d<=DIRF(0);
+				req_dd<=DIRF(1);
+				rget<=DIRF(2);
+				ack<=DIRF(3);
+			elsif(HOLD='0')then
+				req_d<=req_s;
+				req_dd<=req_d;
+				rget<=sel and (drd or WRACK);
+				if(aset='1')then
+					ack<='1';
+				elsif(req_s='0' and f_busy='0')then
+					ack<='0';
+				end if;
 			end if;
 		end if;
 	end process;
 
 	process(fclk)begin
 		if(fclk' event and fclk='1')then
-			if(req_s='1' and req_d='0')then
-				crd<=hrd;
-				cadr<=hadrb;
-				cwd<=hwd;
-			end if;
-			if(sel='1' and drd='1')then
-				rhold<=f_rdat;
+			if(DIRSetF='1')then
+				crd<=DIRF(4);
+				cadr<=DIRF(HF+AW-1 downto HF);
+				cwd<=DIRF(HF+AW+DW-1 downto HF+AW);
+				rhold<=DIRF(HF+AW+2*DW-1 downto HF+AW+DW);
+			elsif(HOLD='0')then
+				if(req_s='1' and req_d='0')then
+					crd<=hrd;
+					cadr<=hadrb;
+					cwd<=hwd;
+				end if;
+				if(sel='1' and drd='1')then
+					rhold<=f_rdat;
+				end if;
 			end if;
 		end if;
 	end process;
@@ -253,5 +309,8 @@ begin
 
 	f_rd<=drd;
 	f_sel<=sel;
+
+	REGC<=rdatb & hwd & hadrb & acks_reg & rdy & ack_l & hrd & req & pend & tkn;
+	REGF<=rhold & cwd & cadr & reqs_reg & crd & ack & rget & req_dd & req_d;
 
 end rtl;

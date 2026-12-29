@@ -116,7 +116,7 @@ set pc88_ram "$pc88_top|SDRAMCde0cvDEMU2:RAM"
 foreach {b c} {FDEB FDE FECB FEC SNDB SND} {
 	set_max_delay -from [pc88_cdc_regs "$b held" [list "$pc88_top|sdrbridge:$b|ADRb\[*\]" "$pc88_top|sdrbridge:$b|WDATb\[*\]" "$pc88_top|sdrbridge:$b|WRb"]] \
 	              -to   [pc88_cdc_regs "$c take" [list "$pc88_ram|${c}ADRb\[*\]" "$pc88_ram|${c}WDATb\[*\]" "$pc88_ram|${c}JOB\[*\]"]] 26.353
-	set_max_delay -from [pc88_cdc_regs "$c read"  [list "$pc88_ram|${c}RDAT\[*\]"]] \
+	set_max_delay -from [pc88_cdc_regs "$c read"  [list "$pc88_ram|${c}RDATb\[*\]"]] \
 	              -to   [pc88_cdc_regs "$b RDATb" [list "$pc88_top|sdrbridge:$b|RDATb\[*\]"]] 52.706
 }
 
@@ -207,7 +207,7 @@ set_max_delay -from $pc88_rclk -to [pc88_cdc_regs "framework VS" {vs_r vs_old vs
 # written by one OUT and taken on clk21m only at the rising edge of STB or CLK,
 # which port 40h writes by another OUT and which passes cdc_sync2 first
 # (RTCSTBs, RTCCKs). One rclk clock is used.
-set_max_delay -from [pc88_cdc_regs "RTC from" [list "$pc88_top|IO_WRS:IOW10|bit0" "$pc88_top|IO_WRS:IOW10|bit1" "$pc88_top|IO_WRS:IOW10|bit2" "$pc88_top|IO_WRS:IOW10|bit3"]] \
+set_max_delay -from [pc88_cdc_regs "RTC from" [list "$pc88_top|IO_WRS:IOW10|b\[0\]" "$pc88_top|IO_WRS:IOW10|b\[1\]" "$pc88_top|IO_WRS:IOW10|b\[2\]" "$pc88_top|IO_WRS:IOW10|b\[3\]"]] \
               -to   [pc88_cdc_regs "RTC to" [list "$pc88_top|rtc4990MiSTer:U_RTC|Clat\[*\]" "$pc88_top|rtc4990MiSTer:U_RTC|S_Pn" "$pc88_top|rtc4990MiSTer:U_RTC|sDIN"]] 13.176
 
 # Port 30h for the tape: the first stage of the synchronizer in PC8801SR.sv.
