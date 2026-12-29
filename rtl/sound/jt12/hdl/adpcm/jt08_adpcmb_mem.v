@@ -36,8 +36,17 @@ module jt08_adpcmb_mem(
     output  reg         ram_stb,
 
     output  reg         ram_oe_n,
-    output  reg         ram_wr_n
+    output  reg         ram_wr_n,
+    // savestate: direct access to the registers below, 64-bit word ss_adr (see jt12_top)
+    input      [ 5:0] ss_adr,
+    input             ss_wr,
+    input      [63:0] ss_wdata,
+    output     [63:0] ss_rdata
 );
+// savestate: words of this block (registers in the order of ss_own, LSB first)
+localparam SS_OWN = 1;
+wire [SS_OWN*64-1:0] ss_new;
+
 
 // state
 localparam  STATE_IDLE  = 'd0,
@@ -54,7 +63,14 @@ reg   [1:0] state;
 reg [RDWAIT:0] waits;       // indicate wait cycle for RAM read
 
 
-always @(posedge clk) begin
+always @(posedge clk) if( ss_wr ) begin
+    ram_busy <= ss_new[0 +: 1];
+    ram_oe_n <= ss_new[1 +: 1];
+    ram_stb  <= ss_new[2 +: 1];
+    ram_wr_n <= ss_new[3 +: 1];
+    state    <= ss_new[4 +: 2];
+    waits    <= ss_new[6 +: 5];
+end else begin
     if ((rst_n == 1'b0) || (clr)) begin
         state       <= STATE_IDLE;
         ram_busy    <= 1'b0;
@@ -125,5 +141,12 @@ always @(posedge clk) begin
         end
     end
 end
+
+wire [SS_OWN*64-1:0] ss_own = { 53'd0, waits, state, ram_wr_n, ram_stb, ram_oe_n, ram_busy };
+genvar ss_i;
+generate for( ss_i=0; ss_i<SS_OWN; ss_i=ss_i+1 ) begin : ss_word
+    assign ss_new[ss_i*64 +: 64] = ss_adr==ss_i ? ss_wdata : ss_own[ss_i*64 +: 64];
+end endgenerate
+assign ss_rdata = (ss_adr < SS_OWN ? ss_own[ss_adr*64 +: 64] : 64'd0);
 
 endmodule // jt08_adpcmb_mem

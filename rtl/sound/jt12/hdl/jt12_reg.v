@@ -104,8 +104,17 @@ module jt12_reg(
     output              amsen_IV,
 
     // envelope operation
-    output          keyon_I
+    output          keyon_I,
+    // savestate: direct access to the registers below, 64-bit word ss_adr (see jt12_top)
+    input      [ 5:0] ss_adr,
+    input             ss_wr,
+    input      [63:0] ss_wdata,
+    output     [63:0] ss_rdata
 );
+// savestate: words of the blocks below
+wire [63:0] ss_rd_u_kon;
+wire        ss_hit_u_kon = ss_adr >= 6'd0 && ss_adr < 6'd1;
+
 
 parameter num_ch=6; // Use only 3 (YM2203/YM2610) or 6 (YM2612/YM2608)
 
@@ -205,6 +214,7 @@ end
 
 `ifndef NOFM
 jt12_kon #(.num_ch(num_ch)) u_kon(
+    .ss_adr( ss_adr-6'd0 ), .ss_wr( ss_wr & ss_hit_u_kon ), .ss_wdata( ss_wdata ), .ss_rdata( ss_rd_u_kon ),
     .rst        ( rst       ),
     .clk        ( clk       ),
     .clk_en     ( clk_en    ),
@@ -335,5 +345,9 @@ jt12_reg_ch #(.NUM_CH(num_ch)) u_regch(
     .pms        ( pms_I         )
 );
 
+`else
+assign ss_rd_u_kon = 64'd0;
 `endif
+assign ss_rdata = (ss_hit_u_kon ? ss_rd_u_kon : 64'd0);
+
 endmodule

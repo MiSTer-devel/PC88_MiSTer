@@ -26,6 +26,7 @@ module jt08_adpcmb_cnt(
     input               clk,    // CPU clock
     input               cen,    // 8MHz cen
     input               cen55,  // clk & cen55 = 55 kHz
+    input               ss_hold,
 
     // counter control
     input       [15:0]  delta_n,
@@ -56,8 +57,17 @@ module jt08_adpcmb_cnt(
     output  reg         ram_read,
 
     output  reg         forward,
-    output  reg         adv
+    output  reg         adv,
+    // savestate: direct access to the registers below, 64-bit word ss_adr (see jt12_top)
+    input      [ 5:0] ss_adr,
+    input             ss_wr,
+    input      [63:0] ss_wdata,
+    output     [63:0] ss_rdata
 );
+// savestate: words of this block (registers in the order of ss_own, LSB first)
+localparam SS_OWN = 1;
+wire [SS_OWN*64-1:0] ss_new;
+
 
 // Counter
 reg [15:0] cnt;
@@ -66,6 +76,9 @@ always @(posedge clk or negedge rst_n)
     if(!rst_n) begin
         cnt <= 'd0;
         adv <= 'b0;
+    end else if( ss_wr ) begin
+        adv <= ss_new[21 +: 1];
+        cnt <= ss_new[24 +: 16];
     end else if(cen55) begin
         if( clr) begin
             cnt <= 'd0;
@@ -92,7 +105,10 @@ always @(posedge clk or negedge rst_n)
     if(!rst_n) begin
         flag     <= 1'b0;
         last_set <= 'b0;
-    end else begin
+    end else if( ss_wr ) begin
+        flag     <= ss_new[43 +: 1];
+        last_set <= ss_new[45 +: 1];
+    end else if( !ss_hold ) begin
         last_set <= set_flag;
         if( clr_flag ) flag <= 1'b0;
         if( !last_set && set_flag ) flag <= 1'b1;
@@ -109,6 +125,15 @@ always @(posedge clk or negedge rst_n)
 		clr_dec    <= 'b1;
         end_hold   <= 'd0;
         eos_wait   <= 'd0;
+    end else if( ss_wr ) begin
+        addr       <= ss_new[0 +: 21];
+        chon       <= ss_new[22 +: 1];
+        clr_dec    <= ss_new[23 +: 1];
+        end_hold   <= ss_new[40 +: 2];
+        eos_wait   <= ss_new[42 +: 1];
+        nibble_sel <= ss_new[46 +: 1];
+        restart    <= ss_new[52 +: 2];
+        set_flag   <= ss_new[54 +: 1];
     end else if (cen) begin
         if (!on || clr) begin
             restart  <= 'd0;
@@ -190,6 +215,11 @@ always @(posedge clk or negedge rst_n)
         reg_read    <= 1'b0;
         pre_wr      <= 1'b0;
         pre_rd      <= 1'b0;
+    end else if( ss_wr ) begin
+        pre_rd    <= ss_new[47 +: 1];
+        pre_wr    <= ss_new[48 +: 1];
+        reg_read  <= ss_new[50 +: 1];
+        reg_write <= ss_new[51 +: 1];
     end else if (cen) begin
         pre_wr      <= stb_wr;
         pre_rd      <= stb_rd_any;
@@ -210,6 +240,9 @@ always @(posedge clk or negedge rst_n)
     if(!rst_n) begin
         ram_read    <= 1'b0;
         forward    <= 'b0;
+    end else if( ss_wr ) begin
+        forward  <= ss_new[44 +: 1];
+        ram_read <= ss_new[49 +: 1];
     end else if (cen) begin
         // register read or fill pipeline
         if (reg_read || (cen55 && chon && adv && !nibble_sel) || (!ram_busy && restart[0])) begin
@@ -227,5 +260,12 @@ always @(posedge clk or negedge rst_n)
         // register write
 assign  ram_write = reg_write;
 
+
+wire [SS_OWN*64-1:0] ss_own = { 9'd0, set_flag, restart, reg_write, reg_read, ram_read, pre_wr, pre_rd, nibble_sel, last_set, forward, flag, eos_wait, end_hold, cnt, clr_dec, chon, adv, addr };
+genvar ss_i;
+generate for( ss_i=0; ss_i<SS_OWN; ss_i=ss_i+1 ) begin : ss_word
+    assign ss_new[ss_i*64 +: 64] = ss_adr==ss_i ? ss_wdata : ss_own[ss_i*64 +: 64];
+end endgenerate
+assign ss_rdata = (ss_adr < SS_OWN ? ss_own[ss_adr*64 +: 64] : 64'd0);
 
 endmodule // jt08_adpcmb_cnt

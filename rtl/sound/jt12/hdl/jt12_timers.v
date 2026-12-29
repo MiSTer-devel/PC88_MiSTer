@@ -39,8 +39,19 @@ module jt12_timers(
   output    flag_A,
   output    flag_B,
   output    overflow_A,
-  output    irq_n
+  output    irq_n,
+    // savestate: direct access to the registers below, 64-bit word ss_adr (see jt12_top)
+    input      [ 5:0] ss_adr,
+    input             ss_wr,
+    input      [63:0] ss_wdata,
+    output     [63:0] ss_rdata
 );
+// savestate: words of the blocks below
+wire [63:0] ss_rd_timer_A;
+wire        ss_hit_timer_A = ss_adr >= 6'd0 && ss_adr < 6'd1;
+wire [63:0] ss_rd_timer_B;
+wire        ss_hit_timer_B = ss_adr >= 6'd1 && ss_adr < 6'd2;
+
 
 parameter num_ch = 6;
 
@@ -60,6 +71,7 @@ end
 wire zero       = num_ch == 6 ? zero : (zero2&zero);
 */
 jt12_timer #(.CW(10)) timer_A(
+    .ss_adr( ss_adr-6'd0 ), .ss_wr( ss_wr & ss_hit_timer_A ), .ss_wdata( ss_wdata ), .ss_rdata( ss_rd_timer_A ),
     .clk        ( clk         ),
     .rst        ( rst         ),
     .cen        ( clk_en      ),
@@ -73,6 +85,7 @@ jt12_timer #(.CW(10)) timer_A(
 );
 
 jt12_timer #(.CW(8),.FREE_EN(1)) timer_B(
+    .ss_adr( ss_adr-6'd1 ), .ss_wr( ss_wr & ss_hit_timer_B ), .ss_wdata( ss_wdata ), .ss_rdata( ss_rd_timer_B ),
     .clk        ( clk         ),
     .rst        ( rst         ),
     .cen        ( clk_en      ),
@@ -84,6 +97,9 @@ jt12_timer #(.CW(8),.FREE_EN(1)) timer_B(
     .enable     ( enable_irq_B),
     .overflow   (             )
 );
+
+assign ss_rdata = (ss_hit_timer_A ? ss_rd_timer_A : 64'd0) |
+                  (ss_hit_timer_B ? ss_rd_timer_B : 64'd0);
 
 endmodule
 
@@ -101,8 +117,17 @@ module jt12_timer #(parameter
     input   clr_flag,
     input   enable,
     output reg flag,
-    output reg overflow
+    output reg overflow,
+    // savestate: direct access to the registers below, 64-bit word ss_adr (see jt12_top)
+    input      [ 5:0] ss_adr,
+    input             ss_wr,
+    input      [63:0] ss_wdata,
+    output     [63:0] ss_rdata
 );
+// savestate: words of this block (registers in the order of ss_own, LSB first)
+localparam SS_OWN = 1;
+wire [SS_OWN*64-1:0] ss_new;
+
 /* verilator lint_off WIDTH */
 reg          load_l;
 reg [CW-1:0] cnt, next;
@@ -112,7 +137,9 @@ reg          free_ov;
 always@(posedge clk, posedge rst)
     if( rst )
         flag <= 1'b0;
-    else /*if(cen)*/ begin
+    else /*if(cen)*/ if( ss_wr ) begin
+        flag <= ss_new[CW +: 1];
+    end else begin
         if( clr_flag )
             flag <= 1'b0;
         else if( cen && zero && load && enable && overflow ) flag<=1'b1;
@@ -123,7 +150,10 @@ always @(*) begin
     {overflow, next }    = { 1'b0, cnt }     + (FREE_EN ? free_ov : 1'b1);
 end
 
-always @(posedge clk) begin
+always @(posedge clk) if( ss_wr ) begin
+    cnt    <= ss_new[0 +: CW];
+    load_l <= ss_new[CW+1+FW +: 1];
+end else begin
     load_l <= load;
     if( !load_l && load ) begin
         cnt <= start_value;
@@ -132,7 +162,9 @@ always @(posedge clk) begin
 end
 
 // Free running counter
-always @(posedge clk) begin
+always @(posedge clk) if( ss_wr ) begin
+    free_cnt <= ss_new[CW+1 +: FW];
+end else begin
     if( rst ) begin
         free_cnt <= 0;
     end else if( cen && zero ) begin
@@ -140,4 +172,11 @@ always @(posedge clk) begin
     end
 end
 /* verilator lint_on WIDTH */
+wire [SS_OWN*64-1:0] ss_own = { {(SS_OWN*64-(CW+1+FW+1)){1'b0}}, load_l, free_cnt, flag, cnt };
+genvar ss_i;
+generate for( ss_i=0; ss_i<SS_OWN; ss_i=ss_i+1 ) begin : ss_word
+    assign ss_new[ss_i*64 +: 64] = ss_adr==ss_i ? ss_wdata : ss_own[ss_i*64 +: 64];
+end endgenerate
+assign ss_rdata = (ss_adr < SS_OWN ? ss_own[ss_adr*64 +: 64] : 64'd0);
+
 endmodule

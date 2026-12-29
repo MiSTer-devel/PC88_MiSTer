@@ -23,6 +23,7 @@ module jt08_adpcm_drvB(
     input           rst_n,
     input           clk,
     input           cen,      // 8MHz cen
+    input           ss_hold,
     input           cen55,    // clk & cen55  =  55 kHz
     // Control
     input           acmd_on_b,  // Control - Process start, Key On
@@ -58,8 +59,23 @@ module jt08_adpcm_drvB(
     input             rd_n,
 
     output reg signed [15:0]  pcm55_l,
-    output reg signed [15:0]  pcm55_r
+    output reg signed [15:0]  pcm55_r,
+    // savestate: direct access to the registers below, 64-bit word ss_adr (see jt12_top)
+    input      [ 5:0] ss_adr,
+    input             ss_wr,
+    input      [63:0] ss_wdata,
+    output     [63:0] ss_rdata
 );
+// savestate: words of this block (registers in the order of ss_own, LSB first)
+localparam SS_OWN = 1;
+wire [SS_OWN*64-1:0] ss_new;
+wire [63:0] ss_rd_u_cnt;
+wire        ss_hit_u_cnt = ss_adr >= 6'd1 && ss_adr < 6'd2;
+wire [63:0] ss_rd_u_decoder;
+wire        ss_hit_u_decoder = ss_adr >= 6'd2 && ss_adr < 6'd3;
+wire [63:0] ss_rd_u_memc;
+wire        ss_hit_u_memc = ss_adr >= 6'd3 && ss_adr < 6'd4;
+
 
 wire nibble_sel;
 wire adv;           // advance to next reading
@@ -106,6 +122,11 @@ always @(posedge clk or negedge rst_n)
         mem_L2 <= 8'h00;
         mem_L3 <= 8'hff;    // the latch reads FFh after power-on
         mem_L4 <= 8'h00;
+    end else if( ss_wr ) begin
+        mem_L1 <= ss_new[4 +: 8];
+        mem_L2 <= ss_new[12 +: 8];
+        mem_L3 <= ss_new[20 +: 8];
+        mem_L4 <= ss_new[28 +: 8];
     end else if (cen) begin
         if (!ram_oe_n)
             mem_L1 <= ram_din;
@@ -124,7 +145,9 @@ assign  ram_dout = mem_L3;
 
 wire [3:0] din  = !nibble_sel ? mem_L4[7:4] : mem_L4[3:0];
 
-always @(posedge clk) begin
+always @(posedge clk) if( ss_wr ) begin
+    flag <= { ss_new[3], 1'b0, ss_new[1:0] };  // flag[F_ZERO] is always 0
+end else if( !ss_hold ) begin
     // flags
     flag[F_BRDY] <= (clr_flag[F_BRDY] | ~mask[F_BRDY]) ? 1'b0 : ~ram_busy;
     flag[F_EOS]  <= (clr_flag[F_EOS]  | ~mask[F_EOS] ) ? 1'b0 : (flag[F_EOS] | flag_eos);
@@ -134,6 +157,7 @@ end
 
 
 jt08_adpcmb_mem u_memc(
+    .ss_adr( ss_adr-6'd3 ), .ss_wr( ss_wr & ss_hit_u_memc ), .ss_wdata( ss_wdata ), .ss_rdata( ss_rd_u_memc ),
     .rst_n       ( rst_n           ),
     .clr         ( acmd_rst_b      ),
     .clk         ( clk             ),
@@ -156,7 +180,9 @@ wire stb_rd = sel_ram & !rd_n;
 assign addr = {3'b000, laddr};
 
 jt08_adpcmb_cnt u_cnt(
+    .ss_adr( ss_adr-6'd1 ), .ss_wr( ss_wr & ss_hit_u_cnt ), .ss_wdata( ss_wdata ), .ss_rdata( ss_rd_u_cnt ),
     .rst_n       ( rst_n           ),
+    .ss_hold     ( ss_hold         ),
     .clk         ( clk             ),
     .cen         ( cen             ),
     .cen55       ( cen55           ),
@@ -192,9 +218,11 @@ jt08_adpcmb_cnt u_cnt(
 wire signed [15:0] pcmdec, pcminter, pcmgain;
 
 jt10_adpcmb u_decoder(
+    .ss_adr( ss_adr-6'd2 ), .ss_wr( ss_wr & ss_hit_u_decoder ), .ss_wdata( ss_wdata ), .ss_rdata( ss_rd_u_decoder ),
     .rst_n  ( rst_n          ),
     .clk    ( clk            ),
     .cen    ( cen            ),
+    .ss_hold( ss_hold        ),
     .adv    ( adv & cen55    ),
     .data   ( din            ),
     .chon   ( chon           ),
@@ -234,5 +262,15 @@ always @(posedge clk) if(cen55) begin
     pcm55_l <= alr_b[1] ? pcmgain : 16'd0;
     pcm55_r <= alr_b[0] ? pcmgain : 16'd0;
 end
+
+wire [SS_OWN*64-1:0] ss_own = { 28'd0, mem_L4, mem_L3, mem_L2, mem_L1, flag };
+genvar ss_i;
+generate for( ss_i=0; ss_i<SS_OWN; ss_i=ss_i+1 ) begin : ss_word
+    assign ss_new[ss_i*64 +: 64] = ss_adr==ss_i ? ss_wdata : ss_own[ss_i*64 +: 64];
+end endgenerate
+assign ss_rdata = (ss_adr < SS_OWN ? ss_own[ss_adr*64 +: 64] : 64'd0) |
+                  (ss_hit_u_cnt ? ss_rd_u_cnt : 64'd0) |
+                  (ss_hit_u_decoder ? ss_rd_u_decoder : 64'd0) |
+                  (ss_hit_u_memc ? ss_rd_u_memc : 64'd0);
 
 endmodule // jt08_adpcm_drvB

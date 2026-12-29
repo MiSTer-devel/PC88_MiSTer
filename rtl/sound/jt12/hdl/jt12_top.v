@@ -33,6 +33,22 @@ module jt12_top (
     input           cs_n,
     input           wr_n,
     input           rd_n,
+    // savestate: ss_hold stops the chip. It changes on the rising edge of clk and goes high only while
+    // ss_busy_chip is low; while it is high rst and cen are low and the CPU bus does not move. The dividers,
+    // their enables, the ADPCM-B flags (YM2608) and the counters that do not wait for cen keep their values. What
+    // follows its inputs on every clk goes on and settles in a few clocks, so the words are read after that.
+    input           ss_hold,
+    // savestate: 64-bit word ss_adr of the registers a restore puts back after writing the chip's registers
+    // again. Each block below has its own range of words.
+    input           [ 5:0] ss_adr,
+    input                  ss_wr,
+    input           [63:0] ss_wdata,
+    output          [63:0] ss_rdata,
+    // savestate: state the save and restore control looks at
+    output                 ss_busy_chip,   // the chip is still taking in the last data write
+    output          [ 2:0] ss_cur_ch,      // position in the slot cycle (24 slots, 12 with 3 channels)
+    output          [ 1:0] ss_cur_op,
+    output                 ss_sch,         // 29h bit 7 (YM2608: a 28h write takes bit 2 only while it is set)
 
     output  [7:0]   dout,
     output          irq_n,
@@ -93,7 +109,34 @@ parameter rd_hold=0, rd_refresh=0;
 // read_bus_hi (YM2608): 47h reads follow the register last selected at 46h (see jt12_dout).
 parameter bus_hold=0, bus_hold5=0, read_bus_hi=0;
 
+// savestate words: 0-1 this block, then the blocks below in this order
+localparam [5:0] SS_B_DOUT = 6'd2,
+                 SS_B_MMR  = 6'd3,                      // 3 words
+                 SS_B_B    = 6'd6,
+                 SS_N_B    = use_adpcm==2 ? 6'd4 : 6'd0,
+                 SS_B_TM   = SS_B_B + SS_N_B,           // 2 words
+                 SS_B_PSG  = SS_B_TM + 6'd2,
+`ifdef NOSSG
+                 SS_N_PSG  = 6'd0,
+`else
+                 SS_N_PSG  = use_ssg==1 ? 6'd9 : 6'd0,
+`endif
+                 SS_WORDS  = SS_B_PSG + SS_N_PSG;
+localparam SS_OWN = 2;
+// FM notes, the rhythm and the LFO have no words: a restore writes their registers again and the notes
+// start again. ADPCM-B has words: the CPU sees its flags, reads its memory and moves its address.
+wire [SS_OWN*64-1:0] ss_new;
+wire [63:0] ss_rd_u_dout, ss_rd_u_mmr, ss_rd_u_adpcm_b, ss_rd_u_timers, ss_rd_u_psg;
+wire ss_hit_u_dout    = ss_adr == SS_B_DOUT;
+wire ss_hit_u_mmr     = ss_adr >= SS_B_MMR && ss_adr < SS_B_MMR + 6'd3;
+wire ss_hit_u_adpcm_b = (ss_adr >= SS_B_B   && ss_adr < SS_B_B + SS_N_B);
+wire ss_hit_u_timers  = ss_adr >= SS_B_TM  && ss_adr < SS_B_TM + 6'd2;
+wire ss_hit_u_psg     = ss_adr >= SS_B_PSG && ss_adr < SS_B_PSG + SS_N_PSG;
+
 wire flag_A, flag_B, busy;
+assign ss_busy_chip = busy;
+assign ss_cur_ch = cur_ch;
+assign ss_cur_op = cur_op;
 
 wire write = !cs_n && !wr_n;
 
@@ -112,6 +155,11 @@ always @(posedge clk)
         ssg_lo   <= 4'd0;
         ssg_hi   <= 1'b0;
         id_sel   <= 1'b0;
+    end else if( ss_wr ) begin
+        last_din <= ss_new[55 +: 8];
+        ssg_lo   <= ss_new[72 +: 4];
+        ssg_hi   <= ss_new[76 +: 1];
+        id_sel   <= ss_new[54 +: 1];
     end else if( write ) begin
         last_din <= din;
         if( !addr[0] ) begin
@@ -128,6 +176,12 @@ always @(posedge clk)
         bus_cnt  <= 27'd0;
         bus_cnt5 <= 27'd0;
         sel_hi   <= 8'd0;
+    end else if( ss_wr ) begin
+        bus_cnt  <= ss_new[ 0 +: 27];
+        bus_cnt5 <= ss_new[27 +: 27];
+        sel_hi   <= ss_new[64 +: 8];
+    end else if( ss_hold ) begin
+        // keep
     end else if( write ) begin
         bus_cnt  <= BUS_HOLD;
         bus_cnt5 <= BUS_HOLD5;
@@ -386,7 +440,9 @@ if( use_adpcm==2 ) begin: gen_adpcm
     assign adpcma_flags = 6'b000000;
     
     jt08_adpcm_drvB u_adpcm_b(
+        .ss_adr( ss_adr-SS_B_B ), .ss_wr( ss_wr & ss_hit_u_adpcm_b ), .ss_wdata( ss_wdata ), .ss_rdata( ss_rd_u_adpcm_b ),
         .rst_n      ( rst_n         ),
+        .ss_hold    ( ss_hold       ),
         .clk        ( clk           ),
         .cen        ( cen           ),
         .cen55      ( clk_en_55     ),
@@ -474,9 +530,11 @@ endgenerate
 
 jt12_dout #(.use_ssg(use_ssg),.use_adpcm(use_adpcm),.use_chipid(use_chipid),.read_bus(read_bus),
     .rd_hold(rd_hold),.rd_refresh(rd_refresh),.read_bus_hi(read_bus_hi)) u_dout(
+        .ss_adr( ss_adr-SS_B_DOUT ), .ss_wr( ss_wr & ss_hit_u_dout ), .ss_wdata( ss_wdata ), .ss_rdata( ss_rd_u_dout ),
 //    .rst_n          ( rst_n         ),
     .rst            ( rst           ),
     .clk            ( clk           ),        // CPU clock
+    .ss_hold        ( ss_hold       ),
     .rd             ( !cs_n && !rd_n ),
     .flag_A         ( flag_A        ),
     .flag_B         ( flag_B        ),
@@ -497,9 +555,11 @@ jt12_dout #(.use_ssg(use_ssg),.use_adpcm(use_adpcm),.use_chipid(use_chipid),.rea
 
 jt12_mmr #(.use_ssg(use_ssg),.num_ch(num_ch),.use_pcm(use_pcm), .use_adpcm(use_adpcm), .mask_div(mask_div), .use_chipid(use_chipid), .busy_len(busy_len))
     u_mmr(
+        .ss_adr( ss_adr-SS_B_MMR ), .ss_wr( ss_wr & ss_hit_u_mmr ), .ss_wdata( ss_wdata ), .ss_rdata( ss_rd_u_mmr ),
     .rst        ( rst       ),
     .clk        ( clk       ),
     .cen        ( cen       ),  // external clock enable
+    .ss_hold    ( ss_hold   ),
     .clk_en     ( clk_en    ),  // internal clock enable
     .clk_en_2   ( clk_en_2  ),  // input cen divided by 2
     .clk_en_ssg ( clk_en_ssg),  // internal clock enable
@@ -513,6 +573,7 @@ jt12_mmr #(.use_ssg(use_ssg),.num_ch(num_ch),.use_pcm(use_pcm), .use_adpcm(use_a
     .ch6op      ( ch6op     ),
     .cur_ch     ( cur_ch    ),
     .cur_op     ( cur_op    ),
+    .ss_sch     ( ss_sch    ),
     // LFO
     .lfo_freq   ( lfo_freq  ),
     .lfo_en     ( lfo_en    ),
@@ -621,6 +682,7 @@ wire timer_cen = fast_timers ? cen : clk_en;
 generate 
     if (use_adpcm==2) begin
         jt12_timers #(.num_ch(num_ch)) u_timers (
+        .ss_adr( ss_adr-SS_B_TM ), .ss_wr( ss_wr & ss_hit_u_timers ), .ss_wdata( ss_wdata ), .ss_rdata( ss_rd_u_timers ),
             .clk        ( clk           ),
             .clk_en     ( timer_cen     ),
             .rst        ( rst           ),
@@ -644,6 +706,7 @@ generate
 
     end else begin
         jt12_timers #(.num_ch(num_ch)) u_timers (
+        .ss_adr( ss_adr-SS_B_TM ), .ss_wr( ss_wr & ss_hit_u_timers ), .ss_wdata( ss_wdata ), .ss_rdata( ss_rd_u_timers ),
             .clk        ( clk           ),
             .clk_en     ( timer_cen     ),
             .rst        ( rst           ),
@@ -693,9 +756,11 @@ generate
     if( use_ssg==1 ) begin : gen_ssg
         jt49 #(.COMP(JT49_COMP), .CLKDIV(JT49_DIV), .YM2203_LUMPED(YM2203_LUMPED))
             u_psg( // note that input ports are not multiplexed
+        .ss_adr( ss_adr-SS_B_PSG ), .ss_wr( ss_wr & ss_hit_u_psg ), .ss_wdata( ss_wdata ), .ss_rdata( ss_rd_u_psg ),
             .rst_n      ( ~rst      ),
             .clk        ( clk       ),    // signal on positive edge
             .clk_en     ( clk_en_ssg),    // clock enable on negative edge
+            .ss_hold    ( ss_hold   ),
             .addr       ( read_bus ? ssg_sel[3:0] : psg_addr ),
             .cs_n       ( 1'b0      ),
             .wr_n       ( psg_wr_n  ),  // write
@@ -932,4 +997,29 @@ always @(posedge zero) begin
     $fwrite(fsnd,"%u", {snd_left, snd_right});
 end
 `endif
+// savestate: this block's words and the read back of all of them
+wire [SS_OWN*64-1:0] ss_own = { 51'd0, ssg_hi, ssg_lo, sel_hi, 1'b0, last_din, id_sel, bus_cnt5, bus_cnt };
+genvar ss_i;
+generate for( ss_i=0; ss_i<SS_OWN; ss_i=ss_i+1 ) begin : ss_word
+    assign ss_new[ss_i*64 +: 64] = ss_adr==ss_i ? ss_wdata : ss_own[ss_i*64 +: 64];
+end endgenerate
+generate
+    if( use_adpcm!=2 ) begin : ss_no_adpcm
+        assign ss_rd_u_adpcm_b = 64'd0;
+    end
+endgenerate
+`ifdef NOSSG
+assign ss_rd_u_psg = 64'd0;
+`else
+generate if( use_ssg!=1 ) begin : ss_no_ssg
+    assign ss_rd_u_psg = 64'd0;
+end endgenerate
+`endif
+assign ss_rdata = (ss_adr < SS_OWN ? ss_own[ss_adr*64 +: 64] : 64'd0) |
+                  (ss_hit_u_dout    ? ss_rd_u_dout    : 64'd0) |
+                  (ss_hit_u_mmr     ? ss_rd_u_mmr     : 64'd0) |
+                  (ss_hit_u_adpcm_b ? ss_rd_u_adpcm_b : 64'd0) |
+                  (ss_hit_u_timers  ? ss_rd_u_timers  : 64'd0) |
+                  (ss_hit_u_psg     ? ss_rd_u_psg     : 64'd0);
+
 endmodule

@@ -25,6 +25,7 @@ module jt49 ( // note that input ports are not multiplexed
     input            rst_n,
     input            clk,    // signal on positive edge
     input            clk_en /* synthesis direct_enable = 1 */,
+    input            ss_hold,
     input  [3:0]     addr,
     input            cs_n,
     input            wr_n,  // write
@@ -43,8 +44,31 @@ module jt49 ( // note that input ports are not multiplexed
 
     input      [7:0] IOB_in,
     output     [7:0] IOB_out,
-    output           IOB_oe
+    output           IOB_oe,
+    // savestate: direct access to the registers below, 64-bit word ss_adr (see jt12_top)
+    input      [ 5:0] ss_adr,
+    input             ss_wr,
+    input      [63:0] ss_wdata,
+    output     [63:0] ss_rdata
 );
+// savestate: words of this block (registers in the order of ss_own, LSB first)
+localparam SS_OWN = 1;
+wire [SS_OWN*64-1:0] ss_new;
+wire [63:0] ss_rd_u_cen;
+wire        ss_hit_u_cen = ss_adr >= 6'd1 && ss_adr < 6'd2;
+wire [63:0] ss_rd_u_chA;
+wire        ss_hit_u_chA = ss_adr >= 6'd2 && ss_adr < 6'd3;
+wire [63:0] ss_rd_u_chB;
+wire        ss_hit_u_chB = ss_adr >= 6'd3 && ss_adr < 6'd4;
+wire [63:0] ss_rd_u_chC;
+wire        ss_hit_u_chC = ss_adr >= 6'd4 && ss_adr < 6'd5;
+wire [63:0] ss_rd_u_env;
+wire        ss_hit_u_env = ss_adr >= 6'd5 && ss_adr < 6'd6;
+wire [63:0] ss_rd_u_envdiv;
+wire        ss_hit_u_envdiv = ss_adr >= 6'd6 && ss_adr < 6'd7;
+wire [63:0] ss_rd_u_ng;
+wire        ss_hit_u_ng = ss_adr >= 6'd7 && ss_adr < 6'd9;
+
 
 parameter [2:0] COMP=3'b000;
 parameter       YM2203_LUMPED=0;
@@ -70,9 +94,11 @@ assign IOB_oe  = regarray[7][7];
 assign sample  = cen16;
 
 jt49_cen #(.CLKDIV(CLKDIV)) u_cen(
+    .ss_adr( ss_adr-6'd1 ), .ss_wr( ss_wr & ss_hit_u_cen ), .ss_wdata( ss_wdata ), .ss_rdata( ss_rd_u_cen ),
     .clk    ( clk     ),
     .rst_n  ( rst_n   ),
     .cen    ( clk_en  ),
+    .ss_hold( ss_hold ),
     .sel    ( sel     ),
     .cen16  ( cen16   ),
     .cen256 ( cen256  )
@@ -80,6 +106,7 @@ jt49_cen #(.CLKDIV(CLKDIV)) u_cen(
 
 // internal modules operate at clk/16
 jt49_div #(12) u_chA(
+    .ss_adr( ss_adr-6'd2 ), .ss_wr( ss_wr & ss_hit_u_chA ), .ss_wdata( ss_wdata ), .ss_rdata( ss_rd_u_chA ),
     .clk        ( clk           ),
     .rst_n      ( rst_n         ),
     .cen        ( cen16         ),
@@ -88,6 +115,7 @@ jt49_div #(12) u_chA(
 );
 
 jt49_div #(12) u_chB(
+    .ss_adr( ss_adr-6'd3 ), .ss_wr( ss_wr & ss_hit_u_chB ), .ss_wdata( ss_wdata ), .ss_rdata( ss_rd_u_chB ),
     .clk        ( clk           ),
     .rst_n      ( rst_n         ),
     .cen        ( cen16         ),
@@ -96,6 +124,7 @@ jt49_div #(12) u_chB(
 );
 
 jt49_div #(12) u_chC(
+    .ss_adr( ss_adr-6'd4 ), .ss_wr( ss_wr & ss_hit_u_chC ), .ss_wdata( ss_wdata ), .ss_rdata( ss_rd_u_chC ),
     .clk        ( clk           ),
     .rst_n      ( rst_n         ),
     .cen        ( cen16         ),
@@ -104,6 +133,7 @@ jt49_div #(12) u_chC(
 );
 
 jt49_noise u_ng(
+    .ss_adr( ss_adr-6'd7 ), .ss_wr( ss_wr & ss_hit_u_ng ), .ss_wdata( ss_wdata ), .ss_rdata( ss_rd_u_ng ),
     .clk    ( clk               ),
     .cen    ( cen16             ),
     .rst_n  ( rst_n             ),
@@ -117,6 +147,7 @@ wire [15:0] eg_period   = {regarray[4'hc],regarray[4'hb]};
 wire        null_period = eg_period == 16'h0;
 
 jt49_div #(16) u_envdiv(
+    .ss_adr( ss_adr-6'd6 ), .ss_wr( ss_wr & ss_hit_u_envdiv ), .ss_wdata( ss_wdata ), .ss_rdata( ss_rd_u_envdiv ),
     .clk    ( clk               ),
     .cen    ( cen256            ),
     .rst_n  ( rst_n             ),
@@ -127,6 +158,7 @@ jt49_div #(16) u_envdiv(
 reg eg_restart;
 
 jt49_eg u_env(
+    .ss_adr( ss_adr-6'd5 ), .ss_wr( ss_wr & ss_hit_u_env ), .ss_wdata( ss_wdata ), .ss_rdata( ss_rd_u_env ),
     .clk        ( clk               ),
     .cen        ( cen256            ),
     .step       ( eg_step           ),
@@ -182,6 +214,8 @@ always @(posedge clk, negedge rst_n) begin
         B      <= 10'd0;
         C      <= 10'd0;
         sound  <= 12'd0;
+    end else if( ss_wr ) begin
+        acc_st <= ss_new[0 +: 4];
     end else if(clk_en) begin
         acc_st <= { acc_st[2:0], acc_st[3] };
         // Lumping the channel outputs for YM2203 will cause only the higher
@@ -254,5 +288,19 @@ always @(posedge clk, negedge rst_n) begin
         end
     end
 end
+
+wire [SS_OWN*64-1:0] ss_own = { 60'd0, acc_st };
+genvar ss_i;
+generate for( ss_i=0; ss_i<SS_OWN; ss_i=ss_i+1 ) begin : ss_word
+    assign ss_new[ss_i*64 +: 64] = ss_adr==ss_i ? ss_wdata : ss_own[ss_i*64 +: 64];
+end endgenerate
+assign ss_rdata = (ss_adr < SS_OWN ? ss_own[ss_adr*64 +: 64] : 64'd0) |
+                  (ss_hit_u_cen ? ss_rd_u_cen : 64'd0) |
+                  (ss_hit_u_chA ? ss_rd_u_chA : 64'd0) |
+                  (ss_hit_u_chB ? ss_rd_u_chB : 64'd0) |
+                  (ss_hit_u_chC ? ss_rd_u_chC : 64'd0) |
+                  (ss_hit_u_env ? ss_rd_u_env : 64'd0) |
+                  (ss_hit_u_envdiv ? ss_rd_u_envdiv : 64'd0) |
+                  (ss_hit_u_ng ? ss_rd_u_ng : 64'd0);
 
 endmodule

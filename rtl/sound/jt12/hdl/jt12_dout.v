@@ -20,6 +20,7 @@
 */
 
 module jt12_dout(
+    input             ss_hold,
     // input             rst_n,
     input             rst,
     input             clk,        // CPU clock
@@ -38,8 +39,17 @@ module jt12_dout(
     input      [7:0]  last_din,
     input      [7:0]  sel_hi,
     input      [1:0]  addr,
-    output reg [7:0]  dout
+    output reg [7:0]  dout,
+    // savestate: direct access to the registers below, 64-bit word ss_adr (see jt12_top)
+    input      [ 5:0] ss_adr,
+    input             ss_wr,
+    input      [63:0] ss_wdata,
+    output     [63:0] ss_rdata
 );
+// savestate: words of this block (registers in the order of ss_own, LSB first)
+localparam SS_OWN = 1;
+wire [SS_OWN*64-1:0] ss_new;
+
 
 parameter use_ssg=0, use_adpcm=0, use_chipid=0;
 parameter read_bus=0; // 1: bits a register does not drive read as the last byte written to the chip (YM2203, YM2608)
@@ -62,14 +72,20 @@ reg         rd6;
 reg  [21:0] rd6_cnt;
 wire        rd_first = rd && !rd_l;
 
-always @(posedge clk) begin
+always @(posedge clk) if( ss_wr ) begin
+    rd6     <= ss_new[0 +: 1];
+    rd6_cnt <= ss_new[1 +: 22];
+    rd_bits <= ss_new[23 +: 5];
+    rd_cnt  <= ss_new[28 +: 22];
+    rd_l    <= ss_new[50 +: 1];
+end else begin
     if( rst ) begin
         rd_bits <= 5'd0;
         rd_cnt  <= 22'd0;
         rd_l    <= 1'b0;
         rd6     <= 1'b0;
         rd6_cnt <= 22'd0;
-    end else begin
+    end else if( !ss_hold ) begin
         rd_l <= rd;
         if( read_bus_hi!=0 && rd_hold!=0 && rd_first && addr[0] ) begin
             rd6     <= dout[6];
@@ -119,5 +135,12 @@ always @(posedge clk) begin
             { dout_b };   // read from ADPCM-B
     endcase
 end
+
+wire [SS_OWN*64-1:0] ss_own = { 13'd0, rd_l, rd_cnt, rd_bits, rd6_cnt, rd6 };
+genvar ss_i;
+generate for( ss_i=0; ss_i<SS_OWN; ss_i=ss_i+1 ) begin : ss_word
+    assign ss_new[ss_i*64 +: 64] = ss_adr==ss_i ? ss_wdata : ss_own[ss_i*64 +: 64];
+end endgenerate
+assign ss_rdata = (ss_adr < SS_OWN ? ss_own[ss_adr*64 +: 64] : 64'd0);
 
 endmodule // jt12_dout

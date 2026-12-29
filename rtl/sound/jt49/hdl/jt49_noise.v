@@ -27,8 +27,19 @@ module jt49_noise(
     input       clk,
     input       rst_n,
     input [4:0] period,
-    output reg  noise
+    output reg  noise,
+    // savestate: direct access to the registers below, 64-bit word ss_adr (see jt12_top)
+    input      [ 5:0] ss_adr,
+    input             ss_wr,
+    input      [63:0] ss_wdata,
+    output     [63:0] ss_rdata
 );
+// savestate: words of this block (registers in the order of ss_own, LSB first)
+localparam SS_OWN = 1;
+wire [SS_OWN*64-1:0] ss_new;
+wire [63:0] ss_rd_u_div;
+wire        ss_hit_u_div = ss_adr >= 6'd1 && ss_adr < 6'd2;
+
 
 reg [5:0]count;
 reg [16:0]poly17;
@@ -45,18 +56,30 @@ end
 always @( posedge clk, negedge rst_n )
   if( !rst_n ) 
     poly17 <= 17'd0;
-  else if( cen ) begin
+  else if( ss_wr ) begin
+      last_en <= ss_new[0 +: 1];
+      poly17  <= ss_new[1 +: 17];
+  end else if( cen ) begin
     last_en <= noise_en;
     if( noise_up )
         poly17 <= { poly17[0] ^ poly17[3] ^ poly17_zero, poly17[16:1] };
   end
 
-jt49_div #(5) u_div( 
+jt49_div #(5) u_div(
+    .ss_adr( ss_adr-6'd1 ), .ss_wr( ss_wr & ss_hit_u_div ), .ss_wdata( ss_wdata ), .ss_rdata( ss_rd_u_div ), 
   .clk    ( clk       ), 
   .cen    ( cen       ),
   .rst_n  ( rst_n     ), 
   .period ( period    ), 
   .div    ( noise_en  ) 
 );
+
+wire [SS_OWN*64-1:0] ss_own = { 46'd0, poly17, last_en };
+genvar ss_i;
+generate for( ss_i=0; ss_i<SS_OWN; ss_i=ss_i+1 ) begin : ss_word
+    assign ss_new[ss_i*64 +: 64] = ss_adr==ss_i ? ss_wdata : ss_own[ss_i*64 +: 64];
+end endgenerate
+assign ss_rdata = (ss_adr < SS_OWN ? ss_own[ss_adr*64 +: 64] : 64'd0) |
+                  (ss_hit_u_div ? ss_rd_u_div : 64'd0);
 
 endmodule

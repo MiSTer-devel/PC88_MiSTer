@@ -62,6 +62,15 @@ u_jt12(
     .rst            ( rst          ),        // rst should be at least 6 clk&cen cycles long
     .clk            ( clk          ),        // CPU clock
     .cen            ( cen          ),        // optional clock enable, it not needed leave as 1'b1
+    .ss_hold        ( 1'b0         ),
+    .ss_adr         ( 6'd0         ),
+    .ss_wr          ( 1'b0         ),
+    .ss_wdata       ( 64'd0        ),
+    .ss_rdata       (              ),
+    .ss_busy_chip   (              ),
+    .ss_cur_ch      (              ),
+    .ss_cur_op      (              ),
+    .ss_sch         (              ),
     .din            ( din          ),
     .addr           ( addr         ),
     .cs_n           ( cs_n         ),

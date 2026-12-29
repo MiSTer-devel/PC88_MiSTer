@@ -90,6 +90,7 @@ always @(posedge clk) din <= !nibble_sel ? data[7:4] : data[3:0];
 wire signed [15:0] pcmdec, pcminter, pcmgain;
 
 jt10_adpcmb u_decoder(
+    .ss_adr( 6'd0 ), .ss_wr( 1'b0 ), .ss_wdata( 64'd0 ), .ss_rdata(  ), .ss_hold( 1'b0 ), // savestate ports not used here
     .rst_n  ( rst_n          ),
     .clk    ( clk            ),
     .cen    ( cen            ),

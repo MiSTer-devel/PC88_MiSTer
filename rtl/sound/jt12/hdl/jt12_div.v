@@ -23,14 +23,34 @@ module jt12_div(
     input           rst,
     input           clk,
     input           cen /* synthesis direct_enable */,
+    input           ss_hold,    // keep the registered enables as they are (savestate)
     input     [1:0] div_setting,
-    output reg      clk_en,      // after prescaler
-    output reg      clk_en_2,    // cen divided by 2
-    output reg      clk_en_ssg,
-    output reg      clk_en_666,  // 666 kHz
-    output reg      clk_en_111,  // 111 kHz
-    output reg      clk_en_55    //  55 kHz
+    output          clk_en,      // after prescaler
+    output          clk_en_2,    // cen divided by 2
+    output          clk_en_ssg,
+    output          clk_en_666,  // 666 kHz
+    output          clk_en_111,  // 111 kHz
+    output          clk_en_55,    //  55 kHz
+    // savestate: direct access to the registers below, 64-bit word ss_adr (see jt12_top)
+    input      [ 5:0] ss_adr,
+    input             ss_wr,
+    input      [63:0] ss_wdata,
+    output     [63:0] ss_rdata
 );
+// savestate: words of this block (registers in the order of ss_own, LSB first)
+localparam SS_OWN = 1;
+wire [SS_OWN*64-1:0] ss_new;
+
+
+// While ss_hold is high the enables below keep their values and are not passed on. They are set again
+// on the falling edge before the first clk edge after ss_hold goes low, so they are not saved.
+reg clk_en_r, clk_en_2_r, clk_en_ssg_r, clk_en_666_r, clk_en_111_r, clk_en_55_r;
+assign clk_en     = clk_en_r     & ~ss_hold;
+assign clk_en_2   = clk_en_2_r   & ~ss_hold;
+assign clk_en_ssg = clk_en_ssg_r & ~ss_hold;
+assign clk_en_666 = clk_en_666_r & ~ss_hold;
+assign clk_en_111 = clk_en_111_r & ~ss_hold;
+assign clk_en_55  = clk_en_55_r  & ~ss_hold;
 
 parameter use_ssg=0;
 
@@ -74,13 +94,19 @@ always @(*) begin
 end
 
 `ifdef SIMULATION
-initial clk_en_666 = 1'b0;
+initial clk_en_666_r = 1'b0;
 `endif
 
 reg cen_55_int;
 reg [1:0] div2=2'b0;
 
-always @(negedge clk) begin
+always @(negedge clk) if( ss_wr ) begin
+    cen_adpcm3_int <= ss_new[11 +: 1];
+    cen_adpcm_int  <= ss_new[12 +: 1];
+    cen_int        <= ss_new[13 +: 1];
+    cen_ssg_int    <= ss_new[14 +: 1];
+    cen_55_int     <= ss_new[22 +: 1];
+end else if( !ss_hold ) begin
     cen_int        <= opn_cnt      == 4'd0;
     cen_ssg_int    <= ssg_cnt      == 3'd0;
     cen_adpcm_int  <= adpcm_cnt666 == 5'd0;
@@ -88,18 +114,18 @@ always @(negedge clk) begin
     cen_55_int     <= adpcm_cnt55  == 3'd0;
     `ifdef FASTDIV
     // always enabled for fast sims (use with GYM output, the timers will not work well)
-    clk_en     <= 1'b1;
-    clk_en_2   <= 1'b1;
-    clk_en_ssg <= 1'b1;
-    clk_en_666 <= 1'b1;
-    clk_en_55  <= 1'b1;
+    clk_en_r     <= 1'b1;
+    clk_en_2_r   <= 1'b1;
+    clk_en_ssg_r <= 1'b1;
+    clk_en_666_r <= 1'b1;
+    clk_en_55_r  <= 1'b1;
     `else
-    clk_en     <= cen & cen_int;
-    clk_en_2   <= cen && (div2==2'b00);
-    clk_en_ssg <= use_ssg ? (cen & cen_ssg_int) : 1'b0;
-    clk_en_666 <= cen & cen_adpcm_int;
-    clk_en_111 <= cen & cen_adpcm_int & cen_adpcm3_int;
-    clk_en_55  <= cen & cen_adpcm_int & cen_adpcm3_int & cen_55_int;
+    clk_en_r     <= cen & cen_int;
+    clk_en_2_r   <= cen && (div2==2'b00);
+    clk_en_ssg_r <= use_ssg ? (cen & cen_ssg_int) : 1'b0;
+    clk_en_666_r <= cen & cen_adpcm_int;
+    clk_en_111_r <= cen & cen_adpcm_int & cen_adpcm3_int;
+    clk_en_55_r  <= cen & cen_adpcm_int & cen_adpcm3_int & cen_55_int;
     `endif
 end
 
@@ -111,7 +137,9 @@ always @(posedge clk)
 
 // OPN
 always @(posedge clk)
-    if( cen ) begin
+    if( ss_wr ) begin
+        opn_cnt <= ss_new[15 +: 4];
+    end else if( cen ) begin
         if( opn_cnt == opn_pres ) begin
             opn_cnt <= 4'd0;  
         end
@@ -120,7 +148,9 @@ always @(posedge clk)
 
 // SSG
 always @(posedge clk)
-    if( cen ) begin
+    if( ss_wr ) begin
+        ssg_cnt <= ss_new[19 +: 3];
+    end else if( cen ) begin
         if( ssg_cnt == ssg_pres ) begin
             ssg_cnt <= 3'd0;            
         end
@@ -129,7 +159,11 @@ always @(posedge clk)
 
 // ADPCM-A
 always @(posedge clk)
-    if( cen ) begin
+    if( ss_wr ) begin
+        adpcm_cnt111 <= ss_new[0 +: 3];
+        adpcm_cnt55  <= ss_new[3 +: 3];
+        adpcm_cnt666 <= ss_new[6 +: 5];
+    end else if( cen ) begin
         adpcm_cnt666 <= adpcm_cnt666==5'd11 ? 5'd0 : adpcm_cnt666 + 5'd1;
         if( adpcm_cnt666==5'd0 ) begin
             adpcm_cnt111 <= adpcm_cnt111==3'd5 ? 3'd0 : adpcm_cnt111+3'd1;
@@ -137,5 +171,12 @@ always @(posedge clk)
                 adpcm_cnt55 <= adpcm_cnt55==3'd1 ? 3'd0: adpcm_cnt55+3'd1;
         end
     end
+
+wire [SS_OWN*64-1:0] ss_own = { 41'd0, cen_55_int, ssg_cnt, opn_cnt, cen_ssg_int, cen_int, cen_adpcm_int, cen_adpcm3_int, adpcm_cnt666, adpcm_cnt55, adpcm_cnt111 };
+genvar ss_i;
+generate for( ss_i=0; ss_i<SS_OWN; ss_i=ss_i+1 ) begin : ss_word
+    assign ss_new[ss_i*64 +: 64] = ss_adr==ss_i ? ss_wdata : ss_own[ss_i*64 +: 64];
+end endgenerate
+assign ss_rdata = (ss_adr < SS_OWN ? ss_own[ss_adr*64 +: 64] : 64'd0);
 
 endmodule // jt12_div

@@ -83,6 +83,8 @@ jt49 #(.COMP(COMP)) u_jt49( // note that input ports are not multiplexed
     .rst_n  (  rst_n     ),
     .clk    (  clk       ),    // signal on positive edge
     .clk_en (  clk_en    ),    // clock enable on negative edge
+    .ss_hold(  1'b0      ),
+    .ss_adr ( 6'd0 ), .ss_wr( 1'b0 ), .ss_wdata( 64'd0 ), .ss_rdata(  ), // savestate port not used here
     .addr   (  addr[3:0] ),
     .cs_n   (  cs_n      ),
     .wr_n   (  wr_n      ),  // write
