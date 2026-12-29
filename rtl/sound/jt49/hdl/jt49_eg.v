@@ -29,8 +29,17 @@ module jt49_eg(
   input           rst_n,
   input           restart,
   input [3:0]     ctrl,
-  output reg [4:0]env
+  output reg [4:0]env,
+    // savestate: direct access to the registers below, 64-bit word ss_adr (see jt12_top)
+    input      [ 5:0] ss_adr,
+    input             ss_wr,
+    input      [63:0] ss_wdata,
+    output     [63:0] ss_rdata
 );
+// savestate: words of this block (registers in the order of ss_own, LSB first)
+localparam SS_OWN = 1;
+wire [SS_OWN*64-1:0] ss_new;
+
 
 reg inv, stop;
 reg [4:0] gain;
@@ -50,7 +59,9 @@ wire step_edge = (step && !last_step) || null_period;
 wire will_invert = (!CONT&&ATT) || (CONT&&ALT);
 reg  rst_latch, rst_clr;
 
-always @(posedge clk) begin
+always @(posedge clk) if( ss_wr ) begin
+    rst_latch <= ss_new[7 +: 1];
+end else begin
     if( restart ) rst_latch <= 1;
     else if(rst_clr ) rst_latch <= 0;
 end
@@ -62,7 +73,13 @@ always @( posedge clk, negedge rst_n )
         stop    <= 0;
         rst_clr <= 0;
     end
-    else if( cen ) begin
+    else if( ss_wr ) begin
+        gain      <= ss_new[0 +: 5];
+        inv       <= ss_new[5 +: 1];
+        last_step <= ss_new[6 +: 1];
+        stop      <= ss_new[8 +: 1];
+        rst_clr   <= ss_new[9 +: 1];
+    end else if( cen ) begin
         last_step <= step;
         if( rst_latch ) begin
             gain    <= 5'h1F;
@@ -84,5 +101,12 @@ always @( posedge clk, negedge rst_n )
             end
         end
     end
+
+wire [SS_OWN*64-1:0] ss_own = { 54'd0, rst_clr, stop, rst_latch, last_step, inv, gain };
+genvar ss_i;
+generate for( ss_i=0; ss_i<SS_OWN; ss_i=ss_i+1 ) begin : ss_word
+    assign ss_new[ss_i*64 +: 64] = ss_adr==ss_i ? ss_wdata : ss_own[ss_i*64 +: 64];
+end endgenerate
+assign ss_rdata = (ss_adr < SS_OWN ? ss_own[ss_adr*64 +: 64] : 64'd0);
 
 endmodule

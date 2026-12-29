@@ -23,6 +23,7 @@ module jt12_mmr(
     input           rst,
     input           clk,
     input           cen /* synthesis direct_enable */,
+    input           ss_hold,
     output          clk_en,
     output          clk_en_2,
     output          clk_en_ssg,
@@ -36,6 +37,7 @@ module jt12_mmr(
     output          ch6op,
     output  [2:0]   cur_ch,
     output  [1:0]   cur_op,
+    output          ss_sch,     // savestate: 29h bit 7
     // LFO
     output  reg [2:0]   lfo_freq,
     output  reg         lfo_en,
@@ -141,16 +143,31 @@ module jt12_mmr(
     // Bus select
     output          sel_chipid,
     output          sel_ram_dat,
-    output          sel_dac_dat
+    output          sel_dac_dat,
+    // savestate: direct access to the registers below, 64-bit word ss_adr (see jt12_top)
+    input      [ 5:0] ss_adr,
+    input             ss_wr,
+    input      [63:0] ss_wdata,
+    output     [63:0] ss_rdata
 );
+// savestate: words of this block (registers in the order of ss_own, LSB first)
+localparam SS_OWN = 1;
+wire [SS_OWN*64-1:0] ss_new;
+wire [63:0] ss_rd_u_div;
+wire        ss_hit_u_div = ss_adr >= 6'd1 && ss_adr < 6'd2;
+wire [63:0] ss_rd_u_reg;
+wire        ss_hit_u_reg = ss_adr >= 6'd2 && ss_adr < 6'd3;
+
 
 parameter use_ssg=0, num_ch=6, use_pcm=1, use_adpcm=0, mask_div=1, use_chipid=0;
 parameter busy_len=32; // BUSY after a data write, in synthesizer clock cycles (1 to 32)
 
 jt12_div #(.use_ssg(use_ssg)) u_div (
+    .ss_adr( ss_adr-6'd1 ), .ss_wr( ss_wr & ss_hit_u_div ), .ss_wdata( ss_wdata ), .ss_rdata( ss_rd_u_div ),
     .rst            ( rst             ),
     .clk            ( clk             ),
     .cen            ( cen             ),
+    .ss_hold        ( ss_hold         ),
     .div_setting    ( div_setting     ),
     .clk_en         ( clk_en          ),
     .clk_en_2       ( clk_en_2        ),
@@ -191,6 +208,7 @@ localparam  REG_TESTYM  =   8'h21,
 
 reg csm, effect;
 reg sch;
+assign ss_sch = sch;
 
 reg [ 2:0] block_ch3op2,  block_ch3op3,  block_ch3op1;
 reg [10:0] fnum_ch3op2, fnum_ch3op3, fnum_ch3op1;
@@ -238,7 +256,22 @@ wire [2:0] ch_sel = {part, selected_register[1:0]};
 // this runs at clk speed, no clock gating here
 // if I try to make this an async rst it fails to map it
 // as flip flops but uses latches instead. So I keep it as sync. reset
-always @(posedge clk) begin : memory_mapped_registers
+always @(posedge clk) if( ss_wr ) begin
+    acmd_on_b         <= ss_new[0 +: 1];
+    aon_a             <= ss_new[1 +: 8];
+    ch_din            <= ss_new[9 +: 8];
+    // with mask_div the divider is never written and stays at its reset value; with 3 channels
+    // (jt03, which ties addr[1] to 0) there is no part 1: these load the values they always have
+    div_setting       <= mask_div ? 2'b10 : ss_new[17 +: 2];
+    latch_fnum        <= ss_new[19 +: 6];
+    op_din            <= ss_new[25 +: 8];
+    part              <= num_ch==3 ? 1'b0 : ss_new[33 +: 1];
+    selected_register <= ss_new[34 +: 8];
+    up_ch             <= { num_ch==3 ? 1'b0 : ss_new[44], ss_new[42 +: 2] };
+    up_keyon          <= ss_new[45 +: 1];
+    up_op             <= ss_new[46 +: 2];
+    up_opreg          <= ss_new[48 +: 7];
+end else begin : memory_mapped_registers
     if( rst ) begin
         selected_register   <= 0;
         div_setting         <= 2'b10; // FM=1/6, SSG=1/4
@@ -575,6 +608,7 @@ always @(posedge clk, posedge rst) begin
 end
 
 jt12_reg #(.num_ch(num_ch)) u_reg(
+    .ss_adr( ss_adr-6'd2 ), .ss_wr( ss_wr & ss_hit_u_reg ), .ss_wdata( ss_wdata ), .ss_rdata( ss_rd_u_reg ),
     .rst        ( rst       ),
     .clk        ( clk       ),      // P1
     .clk_en     ( clk_en    ),
@@ -656,5 +690,14 @@ jt12_reg #(.num_ch(num_ch)) u_reg(
     .s3_enters  ( s3_enters ),
     .s4_enters  ( s4_enters )
 );
+
+wire [SS_OWN*64-1:0] ss_own = { 9'd0, up_opreg, up_op, up_keyon, up_ch, selected_register, part, op_din, latch_fnum, div_setting, ch_din, aon_a, acmd_on_b };
+genvar ss_i;
+generate for( ss_i=0; ss_i<SS_OWN; ss_i=ss_i+1 ) begin : ss_word
+    assign ss_new[ss_i*64 +: 64] = ss_adr==ss_i ? ss_wdata : ss_own[ss_i*64 +: 64];
+end endgenerate
+assign ss_rdata = (ss_adr < SS_OWN ? ss_own[ss_adr*64 +: 64] : 64'd0) |
+                  (ss_hit_u_div ? ss_rd_u_div : 64'd0) |
+                  (ss_hit_u_reg ? ss_rd_u_reg : 64'd0);
 
 endmodule

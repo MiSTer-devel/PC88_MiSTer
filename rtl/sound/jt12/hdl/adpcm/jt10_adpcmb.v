@@ -25,14 +25,24 @@ module jt10_adpcmb(
     input           rst_n,
     input           clk,        // CPU clock
     input           cen,        // optional clock enable, if not needed leave as 1'b1
+    input           ss_hold,
     input   [3:0]   data,
     input           chon,       // high if this channel is on
     input           adv,
     input           clr,
     output          dsign,
     output  [15:0]  dx,
-    output signed [15:0] pcm
+    output signed [15:0] pcm,
+    // savestate: direct access to the registers below, 64-bit word ss_adr (see jt12_top)
+    input      [ 5:0] ss_adr,
+    input             ss_wr,
+    input      [63:0] ss_wdata,
+    output     [63:0] ss_rdata
 );
+// savestate: words of this block (registers in the order of ss_own, LSB first)
+localparam SS_OWN = 1;
+wire [SS_OWN*64-1:0] ss_new;
+
 
 localparam stepw = 15, xw=17;
 
@@ -81,8 +91,13 @@ always @( posedge clk or negedge rst_n )
         x1 <= 'd0; step1 <= 'd127;
         d2 <= 'd0; d3 <= 'd0; d4 <= 'd0;
 		  need_clr <= 0;
+    end else if( ss_wr ) begin
+        need_clr   <= ss_new[0 +: 1];
+        step1      <= ss_new[1 +: 15];
+        x1         <= ss_new[16 +: 17];
+        adv2       <= 4'd0;    // a nibble still in the pipeline would write over x1 and step1
     end else begin
-    if( clr )
+    if( clr && !ss_hold )
 		  need_clr <= 1'd1;
 	 if(cen) begin
         adv2 <= {1'b0,adv2[3:1]};
@@ -131,5 +146,12 @@ always @( posedge clk or negedge rst_n )
         end
     end
 	 end
+
+wire [SS_OWN*64-1:0] ss_own = { 31'd0, x1, step1, need_clr };
+genvar ss_i;
+generate for( ss_i=0; ss_i<SS_OWN; ss_i=ss_i+1 ) begin : ss_word
+    assign ss_new[ss_i*64 +: 64] = ss_adr==ss_i ? ss_wdata : ss_own[ss_i*64 +: 64];
+end endgenerate
+assign ss_rdata = (ss_adr < SS_OWN ? ss_own[ss_adr*64 +: 64] : 64'd0);
 
 endmodule // jt10_adpcm

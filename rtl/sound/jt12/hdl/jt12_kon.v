@@ -35,8 +35,15 @@ module jt12_kon(
     // input            flag_A,
     input           overflow_A,
 
-    output  reg     keyon_I
+    output  reg     keyon_I,
+    // savestate: direct access to the registers below, 64-bit word ss_adr (see jt12_top)
+    // bit 0 keyon_I; with 6 channels also 1 up_keyon_reg, 5:2 tkeyon_op, 8:6 tkeyon_ch
+    input      [ 5:0] ss_adr,
+    input             ss_wr,
+    input      [63:0] ss_wdata,
+    output     [63:0] ss_rdata
 );
+wire ss_w0 = ss_wr && ss_adr==6'd0;
 
 parameter num_ch=6;
 
@@ -57,7 +64,9 @@ if(num_ch==6) begin
         end
     end
 
-    always @(posedge clk) if( clk_en )
+    always @(posedge clk) if( ss_w0 )
+        keyon_I <= ss_wdata[0];
+    else if( clk_en )
         keyon_I <= (csm&&next_ch==3'd2&&overflow2) || csr_out;
 
     reg        up_keyon_reg;
@@ -67,7 +76,13 @@ if(num_ch==6) begin
 
     assign key_upnow = up_keyon_reg && (tkeyon_ch==next_ch) && (next_op == 2'd3);
 
-    always @(posedge clk) if( clk_en ) begin
+    assign ss_rdata = ss_adr==6'd0 ? { 55'd0, tkeyon_ch, tkeyon_op, up_keyon_reg, keyon_I } : 64'd0;
+
+    always @(posedge clk) if( ss_w0 ) begin
+        up_keyon_reg <= ss_wdata[1];
+        tkeyon_op    <= ss_wdata[5:2];
+        tkeyon_ch    <= ss_wdata[8:6];
+    end else if( clk_en ) begin
         if (rst)
             up_keyon_reg <= 1'b0;
         if (up_keyon) begin
@@ -146,8 +161,12 @@ else begin // 3 channels
         end
     end
     
-    always @(posedge clk) if( clk_en )
+    always @(posedge clk) if( ss_w0 )
+        keyon_I <= ss_wdata[0];
+    else if( clk_en )
         keyon_I <= (csm&&next_ch==3'd2&&overflow2) || csr_out;
+
+    assign ss_rdata = ss_adr==6'd0 ? { 63'd0, keyon_I } : 64'd0;
 
     jt12_sh_rst #(.width(1),.stages(12),.rstval(1'b0)) u_konch1(
         .clk    ( clk       ),

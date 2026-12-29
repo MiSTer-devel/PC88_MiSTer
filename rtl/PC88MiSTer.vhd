@@ -1499,6 +1499,15 @@ component JT03
 		cs_n	:in std_logic;
 		wr_n	:in std_logic;
 		rd_n	:in std_logic	:='1';
+		ss_hold	:in std_logic	:='0';
+		ss_adr	:in std_logic_vector(5 downto 0)	:=(others=>'0');
+		ss_wr	:in std_logic	:='0';
+		ss_wdata	:in std_logic_vector(63 downto 0)	:=(others=>'0');
+		ss_rdata	:out std_logic_vector(63 downto 0);
+		ss_busy_chip	:out std_logic;
+		ss_cur_ch	:out std_logic_vector(2 downto 0);
+		ss_cur_op	:out std_logic_vector(1 downto 0);
+		ss_sch	:out std_logic;
 		
 		dout	:out std_logic_vector(7 downto 0);
 		irq_n	:out std_logic;
@@ -1539,6 +1548,15 @@ component JTOPNA
 		cs_n	:in std_logic;
 		wr_n	:in std_logic;
 		rd_n	:in std_logic;
+		ss_hold	:in std_logic	:='0';
+		ss_adr	:in std_logic_vector(5 downto 0)	:=(others=>'0');
+		ss_wr	:in std_logic	:='0';
+		ss_wdata	:in std_logic_vector(63 downto 0)	:=(others=>'0');
+		ss_rdata	:out std_logic_vector(63 downto 0);
+		ss_busy_chip	:out std_logic;
+		ss_cur_ch	:out std_logic_vector(2 downto 0);
+		ss_cur_op	:out std_logic_vector(1 downto 0);
+		ss_sch	:out std_logic;
 		
 		dout	:out std_logic_vector(7 downto 0);
 		irq_n	:out std_logic;
