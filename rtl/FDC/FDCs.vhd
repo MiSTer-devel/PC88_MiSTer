@@ -14,7 +14,8 @@ generic(
 	rdytout		:integer	:=800;
 	preseek		:std_logic	:='0';
 	sysclk		:integer	:=20;
-	oneclk		:boolean	:=false		--sclk is fclk and sce is '1'
+	oneclk		:boolean	:=false;		--sclk is fclk and sce is '1'
+	ndrive		:integer	:=4			--4, or 2: drives 2 and 3 are never ready and, with preseek '0', never seek
 );
 port(
 	RDn		:in std_logic;
@@ -289,6 +290,7 @@ signal	seek_endv	:std_logic_vector(3 downto 0);
 signal	seek_busyv	:std_logic_vector(3 downto 0);
 signal	seek_errv	:std_logic_vector(3 downto 0);
 signal	seekbusy	:std_logic;
+signal	hs_on23,hs_set2,hs_ini2,hs_sft2,hs_set3,hs_ini3,hs_sft3	:std_logic;
 signal	seekusel	:std_logic_vector(1 downto 0);
 signal	seekpend		:std_logic_vector(3 downto 0);
 
@@ -367,7 +369,7 @@ signal	wrbitex		:std_logic;
 signal	wrenex		:std_logic;
 
 signal	RDDAT_DAT	:std_logic_vector(7 downto 0);
-signal	nturns		:integer range 0 to 3;
+signal	nturns		:integer range 0 to 1;	-- (set only to 0 and 1)
 signal	indexb		:std_logic;
 signal	lindex		:std_logic;
 -- signal	contdata	:std_logic;
@@ -4962,9 +4964,19 @@ begin
 		rstn		=>rstn
 	);
 	
+	-- (drives 2 and 3, when they can never be ready: their seeks never start, so their head stays where
+	-- the reset put it; its inputs are held so that it is built as constants)
+	hs_on23<='1' when ndrive>2 else '0';
+	hs_set2<=seek_bgnv(2) and hs_on23;
+	hs_ini2<=seek_initv(2) and hs_on23;
+	hs_sft2<=seek_sft2 and hs_on23;
+	hs_set3<=seek_bgnv(3) and hs_on23;
+	hs_ini3<=seek_initv(3) and hs_on23;
+	hs_sft3<=seek_sft3 and hs_on23;
+
 	hds2	:headseek generic map(maxtrack,30,0) port map(
 		desttrack	=>seek_cyl2,
-		destset		=>seek_bgnv(2),
+		destset		=>hs_set2,
 		setwait		=>0,
 	
 		curtrack	=>seek_cur2,
@@ -4976,16 +4988,16 @@ begin
 		seek		=>STEP2,
 		sdir		=>SDIR2,
 	
-		init		=>seek_initv(2),
+		init		=>hs_ini2,
 		seekerr		=>seek_errv(2),
-		sft			=>seek_sft2,
+		sft			=>hs_sft2,
 		clk			=>fclk,
 		rstn		=>rstn
 	);
 	
 	hds3	:headseek generic map(maxtrack,30,0) port map(
 		desttrack	=>seek_cyl3,
-		destset		=>seek_bgnv(3),
+		destset		=>hs_set3,
 		setwait		=>0,
 	
 		curtrack	=>seek_cur3,
@@ -4997,9 +5009,9 @@ begin
 		seek		=>STEP3,
 		sdir		=>SDIR3,
 	
-		init		=>seek_initv(3),
+		init		=>hs_ini3,
 		seekerr		=>seek_errv(3),
-		sft			=>seek_sft3,
+		sft			=>hs_sft3,
 		clk			=>fclk,
 		rstn		=>rstn
 	);

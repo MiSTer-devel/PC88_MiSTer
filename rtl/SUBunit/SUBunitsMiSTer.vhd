@@ -327,7 +327,8 @@ generic(
 	rdytout		:integer	:=800;
 	preseek		:std_logic	:='0';
 	sysclk		:integer	:=20;
-	oneclk		:boolean	:=false
+	oneclk		:boolean	:=false;
+	ndrive		:integer	:=4
 );
 port(
 	RDn		:in std_logic;
@@ -544,7 +545,8 @@ generic(
 	fclkfreq		:integer	:=30000;
 	sclkfreq		:integer	:=10000;
 	fdwait	:integer	:=10;
-	sramuse	:boolean	:=true
+	sramuse	:boolean	:=true;
+	sasiuse	:boolean	:=true
 );
 port(
 
@@ -929,7 +931,8 @@ begin
 	maxfwidth	=>(BR_300_D*sysclk*16+31250)/62500,
 	fracin		=>true,
 	sysclk		=>sysclk/1000,
-	oneclk		=>true
+	oneclk		=>true,
+	ndrive		=>2			-- readyv is "1100" below: drives 2 and 3 are never ready
 )
 port map(
 	RDn		=>fFDC_RDn,
@@ -994,7 +997,8 @@ port map(
 		fclkfreq		=>sysclk,
 		sclkfreq		=>sysclk,
 		fdwait	=>20,
-		sramuse	=>false
+		sramuse	=>false,
+		sasiuse	=>false
 	)port map(
 	--SASI
 		sasi_din		=>(others=>'0'),

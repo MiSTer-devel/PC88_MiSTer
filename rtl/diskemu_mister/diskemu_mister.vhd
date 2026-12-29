@@ -7,7 +7,8 @@ generic(
 	fclkfreq		:integer	:=30000;
 	sclkfreq		:integer	:=10000;
 	fdwait	:integer	:=10;
-	sramuse	:boolean	:=true		-- false: no SRAM image (sram_ld and sram_st unused), no buffer
+	sramuse	:boolean	:=true;		-- false: no SRAM image (sram_ld and sram_st unused), no buffer
+	sasiuse	:boolean	:=true		-- false: no SASI (its bus inputs are tied off)
 );
 port(
 
@@ -361,6 +362,8 @@ signal	fhram	:ovfhram_t;
 --tracks with a long sector, per drive and track: not written back (the image keeps the long sector as it is)
 type ovlram_t is array(0 to 511) of std_logic;
 signal	ovlram	:ovlram_t:=(others=>'0');
+-- (a copy written with it, so that each of its two reads is a RAM with one read port)
+signal	ovlram_b	:ovlram_t:=(others=>'0');
 signal	ovl_we	:std_logic;
 signal	ovl_wd	:std_logic;
 signal	ovl_q	:std_logic;
@@ -372,6 +375,7 @@ signal	fdtrk1,fdtrk2	:std_logic_vector(9 downto 0);
 type headpos_t is array(0 to 1) of std_logic_vector(6 downto 0);
 signal	headpos	:headpos_t:=(others=>(others=>'1'));	-- head position of each drive, as last selected
 signal	wpsel,wpselq	:std_logic_vector(1 downto 0):="00";	-- drive & side looked up now / one clock ago
+signal	wp_ra	:std_logic_vector(8 downto 0);	-- the row of ovlram looked up for wpsel (one read port)
 signal	wpval	:std_logic;
 signal	wpq		:std_logic;
 signal	ovlwpb	:std_logic_vector(3 downto 0):=(others=>'0');	-- index drive & side
@@ -2537,6 +2541,7 @@ begin
 						--past the end of the buffer: kept at 8040, so that the positions do not wrap and nothing of it is written below 8000
 						vpos:=x"1F68";
 					end if;
+					vpos(15 downto 13):="000";	-- (the clamp leaves them 0; written out so that plast(15-13) and csp_wd(22) are seen constant)
 					csp_wa<=std_logic_vector(ieee.numeric_std.to_unsigned(mj mod 64,6));
 					csp_wd<=vpos(13 downto 0) & pfound & ppar & vhow;
 					csp_we<='1';
@@ -3538,6 +3543,12 @@ begin
 					sasibufstate<=ss_idle;
 				end case;
 			end if;
+			-- without SASI its requests are tied off and the machine never leaves ss_idle: said here so that synthesis sees it
+			if(not sasiuse)then
+				sasibufstate<=ss_idle;
+				mist_rd(bit_sasi)<='0';
+				mist_wr(bit_sasi)<='0';
+			end if;
 		end if;
 	end process;
 	
@@ -3616,6 +3627,7 @@ begin
 			cfh_q<=x"00" & cfhram(conv_integer(cfh_ra));
 			if(ovl_we='1')then
 				ovlram(conv_integer(img_unit & trackno))<=ovl_wd;
+				ovlram_b(conv_integer(img_unit & trackno))<=ovl_wd;
 			end if;
 			ovl_q<=ovlram(conv_integer(img_unit & trackno));
 			--head position of the selected drive (fclk; it changes only on a step)
@@ -3627,16 +3639,18 @@ begin
 			--look up drive & side wpsel; 2D: two head steps per track, odd positions hold no track
 			wpsel<=wpsel+1;
 			wpselq<=wpsel;
+			wpq<=ovlram_b(conv_integer(wp_ra));
 			if(ddm(conv_integer(wpsel(1 downto 1)))='1')then
-				wpq<=ovlram(conv_integer(wpsel(1) & headpos(conv_integer(wpsel(1 downto 1))) & wpsel(0)));
 				wpval<='1';
 			else
-				wpq<=ovlram(conv_integer(wpsel(1) & '0' & headpos(conv_integer(wpsel(1 downto 1)))(6 downto 1) & wpsel(0)));
 				wpval<=not headpos(conv_integer(wpsel(1 downto 1)))(0);
 			end if;
 			ovlwpb(conv_integer(wpselq))<=wpq and wpval;
 		end if;
 	end process;
+
+	wp_ra<=wpsel(1) & headpos(conv_integer(wpsel(1 downto 1))) & wpsel(0) when ddm(conv_integer(wpsel(1 downto 1)))='1' else
+		wpsel(1) & '0' & headpos(conv_integer(wpsel(1 downto 1)))(6 downto 1) & wpsel(0);
 
 end rtl;
 	
