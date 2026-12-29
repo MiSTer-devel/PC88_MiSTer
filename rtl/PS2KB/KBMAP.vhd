@@ -165,11 +165,9 @@ constant OW_NORM	:std_logic_vector(2 downto 0)	:="001";	--as before, through KBR
 constant OW_HOLD	:std_logic_vector(2 downto 0)	:="010";	--another cell, SHIFT as is
 constant OW_SHCH	:std_logic_vector(2 downto 0)	:="011";	--another cell, SHIFT added or removed
 constant OW_NOTH	:std_logic_vector(2 downto 0)	:="100";	--nothing (` has no PC-8801 key)
-type OWN_T is array(0 to 13) of std_logic_vector(2 downto 0);
-type DST_T is array(0 to 13) of std_logic_vector(6 downto 0);
-signal	OWN		:OWN_T;
-signal	DST		:DST_T;		--row & bit
-signal	SADD	:std_logic_vector(13 downto 0);	--1: add SHIFT, 0: remove SHIFT
+type OWS_T is array(0 to 13) of std_logic_vector(1 downto 0);
+signal	OWS		:OWS_T;	--00: OW_NONE, 01: OW_NORM, 10: the handling in US_ENT(i,USFT(i))
+signal	USFT	:std_logic_vector(13 downto 0);	--SHIFT when the key was pressed (used only while OWS is 10): its cell and SHIFT are US_ENT(i,USFT(i))
 --The key that changes SHIFT is shown one at a time: SHIFT first, the cell TKEY later,
 --the cell for at least THOLD, then the cell is taken away and SHIFT TKEY later.
 constant TKEYC	:integer	:=20*CLKCYC;
@@ -237,6 +235,35 @@ begin
 		end case;
 	end if;
 end US_ENT;
+
+--row & bit of the cell
+function US_DST(i :integer; sft :std_logic) return std_logic_vector is
+variable e	:std_logic_vector(10 downto 0);
+begin
+	e:=US_ENT(i,sft);
+	return e(6 downto 0);
+end US_DST;
+
+--1: add SHIFT, 0: remove SHIFT
+function US_SADD(i :integer; sft :std_logic) return std_logic is
+variable e	:std_logic_vector(10 downto 0);
+begin
+	e:=US_ENT(i,sft);
+	return e(7);
+end US_SADD;
+
+--the handling of key i
+function US_OWN(i :integer; s :std_logic_vector(1 downto 0); sft :std_logic) return std_logic_vector is
+variable e	:std_logic_vector(10 downto 0);
+begin
+	if(s="00")then
+		return OW_NONE;
+	elsif(s="01")then
+		return OW_NORM;
+	end if;
+	e:=US_ENT(i,sft);
+	return e(10 downto 8);
+end US_OWN;
 	
 begin
 --	MONOUT<="00000000" when KBSTATE=KS_IDLE else
@@ -268,8 +295,9 @@ begin
 	--BS and DEL as INS/DEL, and the two keys in row 13 bits 0 and 1 as SPACE.
 	--The FH has one CTRL. The right CTRL is held in row 14 bit 4, which software
 	--still reads as 1, and either CTRL reads as CTRL.
-	process(SCANADR,KBROW,OWN,DST,SADD,CURV,CURI,CURP,NUMARROW)
+	process(SCANADR,KBROW,OWS,USFT,CURV,CURI,CURP,NUMARROW)
 	variable r	:std_logic_vector(7 downto 0);
+	variable d	:std_logic_vector(6 downto 0);
 	begin
 		r:=KBROW(conv_integer(SCANADR));
 		case SCANADR is
@@ -304,20 +332,22 @@ begin
 		end if;
 		--US layout: the cells of the keys held, and SHIFT for the key that changes it
 		for i in 0 to 13 loop
-			if(OWN(i)=OW_HOLD and DST(i)(6 downto 3)=SCANADR)then
-				r(conv_integer(DST(i)(2 downto 0))):='0';
+			d:=US_DST(i,USFT(i));
+			if(US_OWN(i,OWS(i),USFT(i))=OW_HOLD and d(6 downto 3)=SCANADR)then
+				r(conv_integer(d(2 downto 0))):='0';
 			end if;
 		end loop;
 		if(CURV='1')then
-			if(SADD(CURI)='1')then
+			d:=US_DST(CURI,USFT(CURI));
+			if(US_SADD(CURI,USFT(CURI))='1')then
 				if(SCANADR=x"8")then r(6):='0'; end if;
 				if(SCANADR=x"e")then r(2):='0'; end if;
 			else
 				if(SCANADR=x"8")then r(6):='1'; end if;
 				if(SCANADR=x"e")then r(3 downto 2):="11"; end if;
 			end if;
-			if((CURP=1 or CURP=2) and DST(CURI)(6 downto 3)=SCANADR)then
-				r(conv_integer(DST(CURI)(2 downto 0))):='0';
+			if((CURP=1 or CURP=2) and d(6 downto 3)=SCANADR)then
+				r(conv_integer(d(2 downto 0))):='0';
 			end if;
 		end if;
 		SCANDAT<=r;
@@ -352,6 +382,7 @@ begin
 	variable ui		:integer range 0 to 14;
 	variable ue		:std_logic_vector(10 downto 0);
 	variable usp	:boolean;
+	variable us	:std_logic;
 	begin
 		if(rstn='0')then
 			KBSTATE<=KS_CLRRAM;
@@ -378,7 +409,7 @@ begin
 			BITSEL<=(others=>'0');
 			KB_TXDAT<=(others=>'0');
 			INITDONEb<='0';
-			OWN<=(others=>OW_NONE);
+			OWS<=(others=>"00");
 			CURV<='0';
 			CURR<='0';
 			CURI<=0;
@@ -411,7 +442,7 @@ begin
 						end if;
 					when others =>
 						if(CURR='1')then
-							OWN(CURI)<=OW_NONE;
+							OWS(CURI)<="00";
 						end if;
 						--the next key takes over in the same clock, so the SHIFT override never drops
 						if(NXTV='1')then
@@ -536,25 +567,26 @@ begin
 					usp:=false;
 					if(ui/=14)then
 						if(F0en='0')then
-							if(OWN(ui)=OW_NONE)then
+							if(US_OWN(ui,OWS(ui),USFT(ui))=OW_NONE)then
 								if(USLAYOUT='1' and KANAen='0' and KBROW(8)(4)='1')then
 									if(KBROW(14)(2)='0' or KBROW(14)(3)='0')then
-										ue:=US_ENT(ui,'1');
+										us:='1';
 									else
-										ue:=US_ENT(ui,'0');
+										us:='0';
 									end if;
+									ue:=US_ENT(ui,us);
 								else
+									us:='0';
 									ue:=OW_NORM & '0' & x"0" & "000";
 								end if;
-								OWN(ui)<=ue(10 downto 8);
+								if(ue(10 downto 8)=OW_NORM)then OWS(ui)<="01"; else OWS(ui)<="10"; end if;
 								if(ue(10 downto 8)/=OW_NORM)then
 									usp:=true;
-									DST(ui)<=ue(6 downto 0);
-									SADD(ui)<=ue(7);
+									USFT(ui)<=us;
 									if(ue(10 downto 8)=OW_SHCH)then
 										if(CURV='1' or NXTV='1')then
 											if(NXTV='1' and NXTR='1')then
-												OWN(NXTI)<=OW_NONE;
+												OWS(NXTI)<="00";
 											end if;
 											NXTV<='1';
 											NXTR<='0';
@@ -568,10 +600,10 @@ begin
 										end if;
 									end if;
 								end if;
-							elsif(OWN(ui)/=OW_NORM)then
+							elsif(US_OWN(ui,OWS(ui),USFT(ui))/=OW_NORM)then
 								--a repeated make: keep how the key is handled
 								usp:=true;
-								if(OWN(ui)=OW_SHCH)then
+								if(US_OWN(ui,OWS(ui),USFT(ui))=OW_SHCH)then
 									if(CURV='1' and CURI=ui and CURR='1')then
 										CURR<='0';
 										if(CURP=3)then
@@ -584,16 +616,16 @@ begin
 								end if;
 							end if;
 						else
-							if(OWN(ui)=OW_NORM)then
-								OWN(ui)<=OW_NONE;
-							elsif(OWN(ui)/=OW_NONE)then
+							if(US_OWN(ui,OWS(ui),USFT(ui))=OW_NORM)then
+								OWS(ui)<="00";
+							elsif(US_OWN(ui,OWS(ui),USFT(ui))/=OW_NONE)then
 								usp:=true;
-								if(OWN(ui)=OW_SHCH and CURV='1' and CURI=ui)then
+								if(US_OWN(ui,OWS(ui),USFT(ui))=OW_SHCH and CURV='1' and CURI=ui)then
 									CURR<='1';
-								elsif(OWN(ui)=OW_SHCH and NXTV='1' and NXTI=ui)then
+								elsif(US_OWN(ui,OWS(ui),USFT(ui))=OW_SHCH and NXTV='1' and NXTI=ui)then
 									NXTR<='1';
 								else
-									OWN(ui)<=OW_NONE;
+									OWS(ui)<="00";
 								end if;
 							end if;
 						end if;

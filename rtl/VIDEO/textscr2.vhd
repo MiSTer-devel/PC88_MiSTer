@@ -93,7 +93,6 @@ signal	iCURL	:integer range 0 to 63;
 signal	iCURC	:integer range 0 to 127;
 signal	CURV	:std_logic;
 signal	CURF	:std_logic;
-signal	CICOUNT	:integer range 0 to CBLINKINT-1;
 signal	BLKF	:std_logic;
 signal	BICOUNT	:integer range 0 to BLINKINT-1;
 signal	CHRLINES	:integer range 0 to CHRLMAX24;
@@ -192,19 +191,17 @@ begin
 		end if;
 	end process;
 
+	--The cursor blinks at half the period of the text: it turns over when the blink count
+	--of the text (BICOUNT, from BLINKINT-1 down) is 0 or CBLINKINT, as a count of its own
+	--from CBLINKINT-1 would be 0 (both start at reset and step on each VCOMP).
+	assert BLINKINT=2*CBLINKINT report "TEXTSCR2: the cursor count is taken from the blink count" severity failure;
 	process(clk,rstn)begin
 		if(rstn='0')then
 			CURF<='1';
-			CICOUNT<=CBLINKINT-1;
 		elsif(clk' event and clk='1')then
 		 if(ce='1')then
-			if(VCOMP='1')then
-				if(CICOUNT=0)then
-					CURF<=not CURF;
-					CICOUNT<=CBLINKINT-1;
-				else
-					CICOUNT<=CICOUNT-1;
-				end if;
+			if(VCOMP='1' and (BICOUNT=0 or BICOUNT=CBLINKINT))then
+				CURF<=not CURF;
 			end if;
 		 end if;
 		end if;

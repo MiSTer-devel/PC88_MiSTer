@@ -36,7 +36,7 @@ module cmt_file (
 	input      [63:0] img_size,
 
 	// SD, reaching the host through the cmt_arb arbiter
-	output reg [31:0] sd_lba,
+	output     [31:0] sd_lba,        // the block being read: read by the host only while sd_rd is up
 	output reg        sd_rd,
 	input             sd_ack,
 	input       [8:0] sd_buff_addr,
@@ -65,11 +65,15 @@ reg [31:0] blk = 0;
 reg [9:0]  last_len = 10'd512;     // valid length of the final block; 512 needs ten bits
 // a mount that arrives during a transfer (S_WAIT), applied when the transfer closes
 reg        mnt_pend = 0;
-reg [63:0] mnt_size = 0;
+// bits 63:41 of the size are only tested for zero, so they are kept as one bit
+reg [40:0] mnt_size = 0;
+reg        mnt_hi   = 0;
+wire       mnt_zero = (mnt_size == 0) && !mnt_hi;
 // set by a reset with an image in: the image starts again from block 0
 reg        rewind = 0;
 
 assign dout = blkbuf[rptr];
+assign sd_lba = blk;   // blk does not change while sd_rd or sd_ack is high (but by a reset)
 
 // Block data is taken while this side's read is open; the write pulses can lag sd_ack.
 always @(posedge clk) if (sd_buff_wr && state == S_WAIT) blkbuf[sd_buff_addr] <= sd_buff_dout;
@@ -82,15 +86,16 @@ always @(posedge clk) begin
 		if (mnt_pend) begin
 			size_blocks <= mnt_size[40:9] + 32'(|mnt_size[8:0]);
 			last_len    <= (mnt_size[8:0] == 0) ? 10'd512 : {1'b0, mnt_size[8:0]};
-			no_file     <= (mnt_size == 0);
+			no_file     <= mnt_zero;
 		end
-		rewind   <= mnt_pend ? (mnt_size != 0) : !no_file;
+		rewind   <= mnt_pend ? !mnt_zero : !no_file;
 		mnt_pend <= 1'b0;
 	end else begin
 		if (mounted && state == S_WAIT) begin
 			// The request is kept until the transfer closes; the mount is applied then.
 			mnt_pend <= 1'b1;
-			mnt_size <= img_size;
+			mnt_size <= img_size[40:0];
+			mnt_hi   <= |img_size[63:41];
 		end else if (mounted) begin
 			size_blocks <= img_size[40:9] + 32'(|img_size[8:0]);   // rounded up
 			last_len    <= (img_size[8:0] == 0) ? 10'd512 : {1'b0, img_size[8:0]};
@@ -112,7 +117,6 @@ always @(posedge clk) begin
 			if (blk >= size_blocks) state <= S_EOF;
 			// a new request only after the previous acknowledgement has fallen
 			else if (run && !sd_ack) begin   // no request while the transport is stopped
-				sd_lba <= blk;
 				sd_rd  <= 1'b1;
 				state  <= S_WAIT;
 			end
@@ -128,9 +132,9 @@ always @(posedge clk) begin
 					blk         <= 0;
 					rptr        <= 0;
 					eof         <= 0;
-					no_file     <= (mnt_size == 0);
+					no_file     <= mnt_zero;
 					dout_valid  <= 0;
-					state       <= (mnt_size == 0) ? S_IDLE : S_REQ;
+					state       <= mnt_zero ? S_IDLE : S_REQ;
 					mnt_apply   <= 1'b1;
 				end else begin
 					rptr       <= 0;

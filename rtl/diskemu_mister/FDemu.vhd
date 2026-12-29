@@ -170,6 +170,7 @@ signal	settlex	:integer range 0 to settletime;
 type xstop_t is array(0 to 3) of integer range 0 to xstopmax;
 signal	xstop	:xstop_t;
 signal	xstopx	:integer range 0 to xstopmax;
+signal	xstopn	:integer range 0 to xstopmax;	-- xstopx after one more STEP
 signal	rotstop	:std_logic;
 signal	nodata	:std_logic;
 signal	idxmask	:std_logic;
@@ -852,11 +853,7 @@ begin
 				end if;
 				--0.02 ms ticks at five places of tcnt; the stop ends at sysclk/10-1, so the first tick is 0.02 ms after it
 				if(lSTEPn='1' and STEPn='0' and conv_integer(USEL)=i)then
-					if(xstop(i)>xstopmax-xstopstep)then
-						xstop(i)<=xstopmax;
-					else
-						xstop(i)<=xstop(i)+xstopstep;
-					end if;
+					xstop(i)<=xstopn;	-- (i is USEL here)
 				elsif((tcnt=sysclk/50 or tcnt=sysclk*2/50 or tcnt=sysclk*3/50 or tcnt=sysclk*4/50 or tcnt=sysclk/10-1)
 					and xstop(i)/=0 and settle(i)<=settletime-stoptime)then
 					xstop(i)<=xstop(i)-1;
@@ -867,6 +864,7 @@ begin
 	end process;
 	settlex<=settle(conv_integer(USEL));
 	xstopx<=xstop(conv_integer(USEL));
+	xstopn<=xstopmax when xstopx>xstopmax-xstopstep else xstopx+xstopstep;
 	rotstop<='1' when settlex>settletime-stoptime or xstopx/=0 else '0';
 	nodata<='1' when settlex/=0 else '0';
 	

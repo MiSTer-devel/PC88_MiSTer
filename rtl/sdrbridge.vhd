@@ -51,7 +51,6 @@ signal	DONER	:std_logic;
 signal	DONEW	:std_logic;
 signal	BYREQ	:std_logic;
 signal	ADRb	:std_logic_vector(AWIDTH-1 downto 0);
-signal	LADR	:std_logic_vector(AWIDTH-1 downto 0);
 signal	WRb		:std_logic;
 signal	WDATb	:std_logic_vector(15 downto 0);
 signal	RDATb	:std_logic_vector(15 downto 0);
@@ -70,7 +69,6 @@ begin
 			DONEW<='0';
 			BYREQ<='0';
 			ADRb<=(others=>'0');
-			LADR<=(others=>'0');
 			WRb<='0';
 			WDATb<=(others=>'0');
 			RDATb<=(others=>'0');
@@ -92,15 +90,13 @@ begin
 				end if;
 			elsif(NEWRD='1' or NEWWR='1')then
 				ADRb<=ADR;
-				LADR<=ADR;
 				WRb<=NEWWR;
 				WDATb<=WDAT;
 				BYREQ<='1';
 				PEND<='1';
 				BUSY<='1';
-			elsif(ADRREAD and WR='0' and ADR/=LADR)then
+			elsif(ADRREAD and WR='0' and ADR/=ADRb)then	-- ADRb is the last address taken
 				ADRb<=ADR;
-				LADR<=ADR;
 				WRb<='0';
 				BYREQ<='0';
 				PEND<='1';

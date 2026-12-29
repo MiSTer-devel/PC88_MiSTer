@@ -44,14 +44,17 @@ end GRAPHSCR;
 
 architecture MAIN of GRAPHSCR is
 component graphbuf
+	generic(
+		W			: integer := 8
+	);
 	PORT
 	(
 		clock		: IN STD_LOGIC  := '1';
-		data		: IN STD_LOGIC_VECTOR (7 DOWNTO 0);
+		data		: IN STD_LOGIC_VECTOR (W-1 DOWNTO 0);
 		rdaddress		: IN STD_LOGIC_VECTOR (6 DOWNTO 0);
 		wraddress		: IN STD_LOGIC_VECTOR (6 DOWNTO 0);
 		wren		: IN STD_LOGIC  := '0';
-		q		: OUT STD_LOGIC_VECTOR (7 DOWNTO 0);
+		q		: OUT STD_LOGIC_VECTOR (W-1 DOWNTO 0);
 		ce		: IN STD_LOGIC  := '1'
 	);
 END component;
@@ -78,6 +81,8 @@ signal	RDAT0	:std_logic_vector(7 downto 0);
 signal	RDAT1	:std_logic_vector(7 downto 0);
 signal	RDAT2	:std_logic_vector(7 downto 0);
 signal	RDATE	:std_logic_vector(7 downto 0);
+signal	WDATX	:std_logic_vector(24 downto 0);
+signal	RDATX	:std_logic_vector(24 downto 0);
 signal	BUFWE	:std_logic;
 signal	WADR	:std_logic_vector(6 downto 0);
 signal	RADR	:std_logic_vector(6 downto 0);
@@ -117,10 +122,14 @@ signal	hivs	:integer range 0 to HUWMAX-1;
 signal	gchs	:integer range 2 to HUVIS;	-- bytes read a line (the rest are past the line)
 
 begin
-	buf0    :graphbuf port map(clk,WDAT0,RADR,WADR,BUFWEL,RDAT0,ce);
-	buf1    :graphbuf port map(clk,WDAT1,RADR,WADR,BUFWEL,RDAT1,ce);
-	buf2    :graphbuf port map(clk,WDAT2,RADR,WADR,BUFWEL,RDAT2,ce);
-	bufe    :graphbuf port map(clk,WDATE,RADR,WADR,BUFWEL,RDATE,ce);
+	--The three planes and the line flag share the addresses and the write: one RAM 25 bits wide
+	--(WDATE is all 1 or all 0, so it is kept as one bit).
+	WDATX<=WDATE(0) & WDAT2 & WDAT1 & WDAT0;
+	bufx    :graphbuf generic map(25) port map(clk,WDATX,RADR,WADR,BUFWEL,RDATX,ce);
+	RDAT0<=RDATX(7 downto 0);
+	RDAT1<=RDATX(15 downto 8);
+	RDAT2<=RDATX(23 downto 16);
+	RDATE<=(others=>RDATX(24));
 
 	-- 200-line graphics: 24kHz writes the skipped line as no graphics (see GAPL);
 	-- 31kHz repeats the line above. Past the 400 (15kHz 200) graphic lines the line is

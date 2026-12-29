@@ -93,7 +93,6 @@ type range_t is (R_MAIN,R_EXT,R_PCM);
 signal	state	:state_t := S_WAIT;
 signal	rg		:range_t := R_MAIN;
 signal	cnt		:unsigned(20 downto 0) := (others=>'0');
-signal	scnt	:unsigned(13 downto 0) := (others=>'0');
 signal	ltype	:std_logic_vector(1 downto 0) := "00";
 signal	wr_i	:std_logic := '0';
 signal	seen	:std_logic := '0';
@@ -101,6 +100,7 @@ signal	doner	:std_logic := '0';
 signal	last	:std_logic;
 signal	ph		:std_logic;
 signal	sph		:std_logic;
+signal	scnt	:unsigned(13 downto 0);
 
 begin
 	--Last byte of the current SDRAM range.
@@ -148,8 +148,7 @@ begin
 								elsif(rg=R_MAIN or rg=R_EXT)then
 									rg<=R_PCM;
 								else
-									state<=S_SUB;
-									scnt<=(others=>'0');
+									state<=S_SUB;	-- cnt is 0: the sub RAM counts in it too
 								end if;
 							else
 								cnt<=cnt+1;
@@ -159,10 +158,10 @@ begin
 						wr_i<='1';
 					end if;
 				when S_SUB =>
-					if(scnt=to_unsigned(16#3FFF#,14))then
+					if(cnt(13 downto 0)=to_unsigned(16#3FFF#,14))then
 						state<=S_DONE;
 					else
-						scnt<=scnt+1;
+						cnt<=cnt+1;
 					end if;
 				when others =>
 				end case;
@@ -194,6 +193,7 @@ begin
 			x"FF" when (cnt(4) xor cnt(6) xor ph)='1' else
 			x"00";
 
+	scnt<=cnt(13 downto 0);	-- the sub RAM fill (S_SUB): cnt counts from 0 again, read only while SWR
 	sph<=SUBPH(to_integer(scnt(13 downto 8)));
 	SADR<=std_logic_vector(scnt);
 	SWR<='1' when state=S_SUB else '0';
