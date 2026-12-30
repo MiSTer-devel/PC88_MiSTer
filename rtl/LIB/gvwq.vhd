@@ -35,7 +35,15 @@ port(
 
 	clk		:in std_logic;
 	ce_f	:in std_logic;
-	rstn	:in std_logic
+	rstn	:in std_logic;
+
+	--Save and restore: while HOLD is '1' every register keeps its value, REG shows
+	--them all, and DIRSet, given while HOLD is '1', loads back what REG showed (DIR is
+	--not checked). All zero in REG is a state it can hold.
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(35 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(35 downto 0)	:=(others=>'0')
 );
 end GVWQ;
 
@@ -86,39 +94,54 @@ begin
 			pushed<='0';
 			lfsr<=SEED;
 		elsif(clk' event and clk='1')then
-			if(SEL='0')then
-				pushed<='0';
-			end if;
-			if(ce_f='1')then
-				lfsr<=nlfsr;
-				if(en='0')then
-					cnt<=0;
-					age<=(others=>0);
-				else
-					n:=cnt;
-					a:=age;
-					for i in 0 to DMAX-1 loop
-						if(i<n and a(i)<8)then
-							a(i):=a(i)+1;
-						end if;
-					end loop;
-					if(n>0 and a(0)>=minage and (HRTC='1' or VRTC='1' or unsigned(nlfsr(7 downto 0))<phit))then
-						for i in 0 to DMAX-2 loop
-							a(i):=a(i+1);
+			if(DIRSet='1')then
+				cnt<=to_integer(unsigned(DIR(2 downto 0)));
+				age(0)<=to_integer(unsigned(DIR(6 downto 3)));
+				age(1)<=to_integer(unsigned(DIR(10 downto 7)));
+				age(2)<=to_integer(unsigned(DIR(14 downto 11)));
+				age(3)<=to_integer(unsigned(DIR(18 downto 15)));
+				pushed<=DIR(19);
+				lfsr<=DIR(35 downto 20) xor SEED;
+			elsif(HOLD='0')then
+				if(SEL='0')then
+					pushed<='0';
+				end if;
+				if(ce_f='1')then
+					lfsr<=nlfsr;
+					if(en='0')then
+						cnt<=0;
+						age<=(others=>0);
+					else
+						n:=cnt;
+						a:=age;
+						for i in 0 to DMAX-1 loop
+							if(i<n and a(i)<8)then
+								a(i):=a(i)+1;
+							end if;
 						end loop;
-						a(DMAX-1):=0;
-						n:=n-1;
+						if(n>0 and a(0)>=minage and (HRTC='1' or VRTC='1' or unsigned(nlfsr(7 downto 0))<phit))then
+							for i in 0 to DMAX-2 loop
+								a(i):=a(i+1);
+							end loop;
+							a(DMAX-1):=0;
+							n:=n-1;
+						end if;
+						if(wr='1' and pushed='0' and n<depth)then
+							a(n):=0;
+							n:=n+1;
+							pushed<='1';
+						end if;
+						cnt<=n;
+						age<=a;
 					end if;
-					if(wr='1' and pushed='0' and n<depth)then
-						a(n):=0;
-						n:=n+1;
-						pushed<='1';
-					end if;
-					cnt<=n;
-					age<=a;
 				end if;
 			end if;
 		end if;
 	end process;
+
+	REG<=(lfsr xor SEED) &
+		pushed &
+		std_logic_vector(to_unsigned(age(3),4)) & std_logic_vector(to_unsigned(age(2),4)) & std_logic_vector(to_unsigned(age(1),4)) & std_logic_vector(to_unsigned(age(0),4)) &
+		std_logic_vector(to_unsigned(cnt,3));
 
 end rtl;

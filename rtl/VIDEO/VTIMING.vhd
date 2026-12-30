@@ -1,5 +1,6 @@
 library ieee;
 use ieee.std_logic_1164.all;
+use ieee.std_logic_arith.all;
 use ieee.std_logic_unsigned.all;
 use work.VIDEO_TIMING_pkg.all;
 
@@ -35,7 +36,17 @@ port(
 	rstn	:in std_logic;
 	CE3		:out std_logic;
 
-	HUENDT	:in integer range 0 to HUWMAX-1	:=HUWIDTH24-1	-- last character of a line in 24kHz or 15kHz timing
+	HUENDT	:in integer range 0 to HUWMAX-1	:=HUWIDTH24-1;	-- last character of a line in 24kHz or 15kHz timing
+
+	--Save and restore: while HOLD is '1' every register keeps its value, REG shows
+	--them but clk2sft and dotced, and DIRSet, given while HOLD is '1', loads
+	--back what REG showed (DIR is not checked). All zero in REG is
+	--a state the counters can hold (the 3-clock ring is kept as the number of its phase).
+	--Not in REG: clk2 is not used, and dotced is only clk3, the video out's pixel clock.
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(59 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(59 downto 0)	:=(others=>'0')
 );
 end VTIMING;
 architecture MAIN of VTIMING is
@@ -61,6 +72,13 @@ signal	dotnum	:integer range 0 to DOTDENMAX-1;
 signal	dotden	:integer range 1 to DOTDENMAX;
 signal	dotce	:std_logic;
 signal	dotced	:std_logic;
+signal	VCOUNTo	:integer range 0 to VWMAX-1;
+signal	vcv,vcov	:std_logic_vector(10 downto 0);
+signal	HUCOUNTo	:integer range 0 to HUWMAX-1;
+signal	UCOUNTo	:integer range 0 to DOTPU-1;
+signal	VCOMPo	:std_logic;
+signal	HCOMPo	:std_logic;
+signal	clk3ph	:std_logic_vector(1 downto 0);
 
 begin
 
@@ -69,10 +87,19 @@ begin
 			clk2sft<="01";
 			clk3sft<="001";
 		elsif(clk' event and clk='1')then
-			clk2sft<=clk2sft(0) & clk2sft(1);
-			clk3sft<=clk3sft(1 downto 0) & clk3sft(2);
+			if(DIRSet='1')then
+				case DIR(1 downto 0) is
+					when "01" =>	clk3sft<="010";
+					when "10" =>	clk3sft<="100";
+					when others =>	clk3sft<="001";
+				end case;
+			elsif(HOLD='0')then
+				clk2sft<=clk2sft(0) & clk2sft(1);
+				clk3sft<=clk3sft(1 downto 0) & clk3sft(2);
+			end if;
 		end if;
 	end process;
+	clk3ph<=clk3sft(2) & clk3sft(1);	-- the ring is one-hot
 	clk2<=clk2sft(1);
 
 	--24kHz: dot enable at DOTNUM24/DOTDEN24 of clk (every 3 or 4 clocks)
@@ -85,14 +112,19 @@ begin
 			dotce<='0';
 			dotced<='0';
 		elsif(clk' event and clk='1')then
-			if(dotacc+dotnum>=dotden)then
-				dotacc<=dotacc+dotnum-dotden;
-				dotce<='1';
-			else
-				dotacc<=dotacc+dotnum;
-				dotce<='0';
+			if(DIRSet='1')then
+				dotacc<=conv_integer(DIR(12 downto 2));
+				dotce<=DIR(13);
+			elsif(HOLD='0')then
+				if(dotacc+dotnum>=dotden)then
+					dotacc<=dotacc+dotnum-dotden;
+					dotce<='1';
+				else
+					dotacc<=dotacc+dotnum;
+					dotce<='0';
+				end if;
+				dotced<=dotce;
 			end if;
-			dotced<=dotce;
 		end if;
 	end process;
 
@@ -111,7 +143,13 @@ begin
 			hcompb<='0';
 			vcompb<='0';
 		elsif(clk' event and clk='1')then
-		 if(clk3b='1')then
+		 if(DIRSet='1')then
+			vcounter<=conv_integer(DIR(58) & DIR(23 downto 14));
+			hucounter<=conv_integer(DIR(30 downto 24));
+			ucounter<=conv_integer(DIR(33 downto 31));
+			hcompb<=DIR(34);
+			vcompb<=DIR(35);
+		 elsif(HOLD='0' and clk3b='1')then
 			hcompb<='0';
 			vcompb<='0';
 			if(ucounter=(DOTPU-1))then
@@ -138,19 +176,40 @@ begin
 	
 	process(clk,rstn)begin
 		if(rstn='0')then
-			VCOUNT<=0;
-			HUCOUNT<=0;
-			UCOUNT<=0;
-			VCOMP<='0';
-			HCOMP<='0';
+			VCOUNTo<=0;
+			HUCOUNTo<=0;
+			UCOUNTo<=0;
+			VCOMPo<='0';
+			HCOMPo<='0';
 		elsif(clk' event and clk='1')then
-			VCOUNT<=vcounter;
-			HUCOUNT<=hucounter;
-			UCOUNT<=ucounter;
-			VCOMP<=vcompb;
-			HCOMP<=hcompb;
+			if(DIRSet='1')then
+				VCOUNTo<=conv_integer(DIR(59) & DIR(45 downto 36));
+				HUCOUNTo<=conv_integer(DIR(52 downto 46));
+				UCOUNTo<=conv_integer(DIR(55 downto 53));
+				VCOMPo<=DIR(56);
+				HCOMPo<=DIR(57);
+			elsif(HOLD='0')then
+				VCOUNTo<=vcounter;
+				HUCOUNTo<=hucounter;
+				UCOUNTo<=ucounter;
+				VCOMPo<=vcompb;
+				HCOMPo<=hcompb;
+			end if;
 		end if;
 	end process;
+	VCOUNT<=VCOUNTo;
+	HUCOUNT<=HUCOUNTo;
+	UCOUNT<=UCOUNTo;
+	VCOMP<=VCOMPo;
+	HCOMP<=HCOMPo;
+
+	vcv<=conv_std_logic_vector(vcounter,11);
+	vcov<=conv_std_logic_vector(VCOUNTo,11);
+	assert DOTPU<=8 report "VTIMING: REG holds the dot count in 3 bits" severity failure;
+	REG<=vcov(10) & vcv(10) & HCOMPo & VCOMPo & conv_std_logic_vector(UCOUNTo,3) & conv_std_logic_vector(HUCOUNTo,7) &
+		vcov(9 downto 0) & vcompb & hcompb & conv_std_logic_vector(ucounter,3) &
+		conv_std_logic_vector(hucounter,7) & vcv(9 downto 0) & dotce &
+		conv_std_logic_vector(dotacc,11) & clk3ph;
 
 end MAIN;
 					

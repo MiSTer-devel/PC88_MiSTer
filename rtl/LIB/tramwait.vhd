@@ -3,6 +3,7 @@
 
 library IEEE;
 use IEEE.std_logic_1164.all;
+use IEEE.numeric_std.all;
 
 --Wait states on CPU accesses to the high-speed RAM (F000h-FFFFh, TMODE=0),
 --as measured on a real FH. The core keeps it in block RAM, which never waits.
@@ -24,7 +25,15 @@ port(
 
 	clk		:in std_logic;
 	ce_f	:in std_logic;
-	rstn	:in std_logic
+	rstn	:in std_logic;
+
+	--Save and restore: while HOLD is '1' every register keeps its value, REG shows
+	--them all, and DIRSet, given while HOLD is '1', loads back what REG showed (DIR is
+	--not checked). All zero in REG is a state it can hold.
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(2 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(2 downto 0)	:=(others=>'0')
 );
 end TRAMWAIT;
 
@@ -43,19 +52,27 @@ begin
 			cnt<=0;
 			done<='0';
 		elsif(clk' event and clk='1')then
-			if(SEL='0')then
-				cnt<=0;
-				done<='0';
-			elsif(ce_f='1')then
-				if(cnt<num and done='0')then
-					cnt<=cnt+1;
-				else
-					done<='1';
+			if(DIRSet='1')then
+				cnt<=to_integer(unsigned(DIR(1 downto 0)));
+				done<=DIR(2);
+			elsif(HOLD='0')then
+				if(SEL='0')then
+					cnt<=0;
+					done<='0';
+				elsif(ce_f='1')then
+					if(cnt<num and done='0')then
+						cnt<=cnt+1;
+					else
+						done<='1';
+					end if;
 				end if;
 			end if;
 		end if;
 	end process;
 
 	WAITn<='0' when SEL='1' and done='0' and cnt<num else '1';
+
+	REG<=done &
+		std_logic_vector(to_unsigned(cnt,2));
 
 end rtl;

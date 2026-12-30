@@ -18,7 +18,8 @@ generic(
 	TBYTES4		:integer	:=TBYTES4D;
 	TBYTES8		:integer	:=TBYTES8D;
 	TBYTEH4		:integer	:=TBYTEH4D;
-	TBYTEH8		:integer	:=TBYTEH8D
+	TBYTEH8		:integer	:=TBYTEH8D;
+	MS_ID		:integer	:=255	-- the memory area of PBUF and ATRK for the save and restore (255: none)
 );
 port(
 	TVRMODE		:in std_logic;
@@ -91,7 +92,38 @@ port(
 	DU			:out std_logic;			-- DMA underrun (51h bit 3)
 	clk			:in std_logic;
 	ce			:in std_logic	:='1';	-- one step: 4 times in 15 rclk clocks (20.24MHz)
-	rstn		:in std_logic
+	rstn		:in std_logic;
+
+	--Save and restore: while HOLD is '1' every register keeps its value, REG shows
+	--them all but PBQ and DONE (nothing reads DONE), and DIRSet, given while HOLD is '1',
+	--loads back what REG showed (DIR is not checked). The text RAM write in progress is in it too, so a load in the middle of a row writes the rest
+	--of that row where and as the saved machine would.
+	--All zero is a state it can hold: STATE is kept as its number (16, no state now, reads
+	--as ST_IDLE), the heights from CHRLMIN24, HCHR, RBYTES, AOFF, brt, brg, capLN, pfHCHR
+	--and FHCH xored with their first values, and BRQ, BUSREQi and MRAM_RDn_q inverted.
+	--Bits that no name takes in REG<= below, and those of atrkv above 20, are 0 and load nothing.
+	HOLD		:in std_logic	:='0';
+	REG			:out std_logic_vector(1934 downto 0);
+	DIRSet		:in std_logic	:='0';
+	DIR			:in std_logic_vector(1934 downto 0)	:=(others=>'0');
+
+	--The row buffers (PBUF, bytes 0-511) and the attributes at the row starts (ATRK, 7 bits,
+	--512-575; the bytes above wrap onto ATRK), through a memory port while held: MS_REQ (a
+	--level, until MS_ACK) asks for the byte MS_ADR(9 downto 0) of the area MS_ADR(23 downto 16),
+	--or writes MS_WDAT there. The byte
+	--is read one clock later, then MS_ACK is high for one clock with MS_RDAT (zero otherwise;
+	--not to be used for a write), and the next request is taken once MS_REQ has gone low.
+	--The read port of PBUF is borrowed while MS_REQ is high, that of ATRK for all of HOLD
+	--(MS_REL is not used). PBQ is not saved: it is read again from PBRA on every clock on which
+	--the port is not borrowed. So HOLD must stay one clock or more after the last MS_REQ and
+	--after DIRSet, and ce must not be high on two clocks in a row.
+	MS_REQ		:in std_logic	:='0';
+	MS_WR		:in std_logic	:='0';
+	MS_ADR		:in std_logic_vector(23 downto 0)	:=(others=>'0');
+	MS_WDAT		:in std_logic_vector(15 downto 0)	:=(others=>'0');
+	MS_RDAT		:out std_logic_vector(15 downto 0);
+	MS_ACK		:out std_logic;
+	MS_REL		:in std_logic	:='0'
 );
 end TRAMCONV;
 
@@ -352,6 +384,14 @@ signal	PSLK		:std_logic_vector(0 to ROWCAP);
 signal	PBWE		:std_logic;
 signal	PBWA,PBRA	:std_logic_vector(8 downto 0);
 signal	PBWD,PBQ	:std_logic_vector(7 downto 0);
+signal	ms_st		:integer range 0 to 2 := 0;		-- the memory port: 0 idle, 1 the byte read, 2 waiting for MS_REQ to fall
+signal	ms_ack_r	:std_logic := '0';
+signal	ms_rdat_r	:std_logic_vector(15 downto 0) := (others=>'0');
+signal	ms_sel		:std_logic;
+signal	pb_lend		:std_logic;						-- the read port lent to the memory port
+signal	pb_we		:std_logic;
+signal	pb_wa,pb_ra	:std_logic_vector(8 downto 0);
+signal	pb_wd		:std_logic_vector(7 downto 0);
 signal	PKA			:std_logic_vector(11 downto 0);	-- (the read of row 0 leaves RDADR as it is)
 --The attribute at the start of each row, without the over and under lines (CURATR has
 --them clear between rows): bits 7 and 5..0
@@ -364,6 +404,10 @@ signal	ATWE		:std_logic:='0';	-- not reset: a write taken just before a reset st
 signal	ATWA		:integer range 0 to ROWCAP-1;
 signal	ATWD		:std_logic_vector(6 downto 0);
 signal	ATRS		:integer range 0 to ROWCAP-1;	-- the row read again (irk in the process)
+signal	at_ra		:integer range 0 to ROWCAP-1;	-- ATRS, or the row the memory port asks while held
+signal	at_we		:std_logic;
+signal	at_wa		:integer range 0 to ROWCAP-1;
+signal	at_wd,at_rd	:std_logic_vector(6 downto 0);
 signal	ATRQ		:std_logic_vector(6 downto 0);	-- ATRK at ATRS, with a write still pending
 signal	RDOFS		:std_logic_vector(15 downto 0);	-- the byte of the row read now (text or attribute)
 signal	RDA			:std_logic_vector(15 downto 0);	-- its address
@@ -466,30 +510,114 @@ signal	lCMD		:std_logic;
 signal	TXLr,TXLr2,TXLr3	:std_logic_vector(5 downto 0);
 --VMODE and VT24, two steps late as before.
 signal	VMODEs1,VT24s1,VT15s1	:std_logic;
+signal	MRAM_RDn_q,BUS_USE_q,TVRAM_WR_q	:std_logic;
+signal	TVRAM_ADR_q	:std_logic_vector(TVAW-1 downto 0);
+--as vectors, for REG
+signal	ssv_ATRCNT	:std_logic_vector(5 downto 0);
+signal	ssv_LINECNT	:std_logic_vector(6 downto 0);
+signal	ssv_RASTER	:std_logic_vector(10 downto 0);
+signal	ssv_capROWS	:std_logic_vector(6 downto 0);
+signal	ssv_REQ	:std_logic_vector(6 downto 0);
+signal	ssv_REQLINE	:std_logic_vector(10 downto 0);
+signal	ssv_pfROWS	:std_logic_vector(6 downto 0);
+signal	ssv_BLKADR	:std_logic_vector(13 downto 0);
+signal	ssv_F0R	:std_logic_vector(13 downto 0);
+signal	ssv_F0C	:std_logic_vector(13 downto 0);
+signal	ssv_RREM	:std_logic_vector(13 downto 0);
+signal	ssv_RLR	:std_logic_vector(13 downto 0);
+signal	ssv_RSR	:std_logic_vector(13 downto 0);
+signal	ssv_RSC	:std_logic_vector(13 downto 0);
+signal	ssv_RRR	:std_logic_vector(13 downto 0);
+signal	ssv_RRC	:std_logic_vector(13 downto 0);
+signal	ssv_SPRR	:std_logic_vector(13 downto 0);
+signal	ssv_SPRC	:std_logic_vector(13 downto 0);
+signal	ssv_DNX	:std_logic_vector(6 downto 0);
+signal	ssv_RRK	:std_logic_vector(6 downto 0);
+signal	ssv_SPK	:std_logic_vector(6 downto 0);
+signal	ssv_STK	:std_logic_vector(5 downto 0);
+signal	ssv_PKR	:std_logic_vector(13 downto 0);
+signal	ssv_ducnt	:std_logic_vector(14 downto 0);
+signal	ssv_waitcount	:std_logic_vector(7 downto 0);
+signal	prsv	:std_logic_vector(1 downto 0);	-- PRS as its number
+signal	pslkv	:std_logic_vector(ROWCAP downto 0);
+signal	TVRAM_WDAT_q	:std_logic_vector(8 downto 0);
+signal	stv			:std_logic_vector(4 downto 0);	-- STATE as its number, for REG
+signal	atrkv		:std_logic_vector(ROWCAP*7-1 downto 0);	-- ATRK0 and the pending write of ATRK, for REG (ATRK itself goes through the memory port)
 
 begin
 
 	RDDAT<=PBQ when RPTR='1' or (BFD='1' and STATE/=ST_PR1) else MRAM_DAT when rTMODE='1' else TRAM_DAT;
 	--the two row buffers (a block RAM: 2 x 256 bytes, for rows up to 80 + 2 x 32 = 144 bytes)
+	--While held the rows write nothing (PBWE keeps its value: the first clock after HOLD writes what the
+	--held one would have) and the read port is lent to the memory port while MS_REQ asks this area.
+	--(The RAM sees only its address, data and write enable chosen here, so it stays a block RAM.)
+	ms_sel<='1' when MS_ID<255 and conv_integer(MS_ADR(23 downto 16))=MS_ID else '0';
+	pb_lend<=HOLD and MS_REQ and ms_sel;
+	pb_wa<=MS_ADR(8 downto 0) when HOLD='1' else PBWA;
+	pb_wd<=MS_WDAT(7 downto 0) when HOLD='1' else PBWD;
+	pb_we<=(pb_lend and MS_WR and not MS_ADR(9)) when HOLD='1' and ms_st=0 else
+			'0' when HOLD='1' else
+			PBWE;
+	pb_ra<=MS_ADR(8 downto 0) when pb_lend='1' else PBRA;
 	process(clk)begin
 		if(clk' event and clk='1')then
-			if(PBWE='1')then
-				PBUF(conv_integer(PBWA))<=PBWD;
+			if(pb_we='1')then
+				PBUF(conv_integer(pb_wa))<=pb_wd;
 			end if;
-			PBQ<=PBUF(conv_integer(PBRA));
+			PBQ<=PBUF(conv_integer(pb_ra));
 		end if;
 	end process;
-	--the attribute at the start of each row (an MLAB: written from the clock after the row starts
-	--to the next ce, read without a register; a read of the row still being written takes the pending value)
+	--the memory port: a request taken (the byte read on the next clock), MS_ACK with it, then MS_REQ falls
 	process(clk)begin
 		if(clk' event and clk='1')then
-			if(ATWE='1')then
-				ATRK(ATWA)<=ATWD;
+			ms_ack_r<='0';
+			ms_rdat_r<=(others=>'0');
+			if(HOLD='1')then
+				case ms_st is
+					when 0 =>
+						if(pb_lend='1')then
+							ms_st<=1;
+						end if;
+					when 1 =>
+						if(MS_ADR(9)='0')then
+							ms_rdat_r(7 downto 0)<=PBQ;
+						else
+							ms_rdat_r(6 downto 0)<=at_rd;
+						end if;
+						ms_ack_r<='1';
+						ms_st<=2;
+					when others =>
+						if(MS_REQ='0')then
+							ms_st<=0;
+						end if;
+				end case;
+			else
+				ms_st<=0;
+			end if;
+		end if;
+	end process;
+	MS_RDAT<=ms_rdat_r;
+	MS_ACK<=ms_ack_r;
+	--the attribute at the start of each row (an MLAB: written from the clock after the row starts
+	--to the next ce, read without a register; a read of the row still being written takes the pending value).
+	--While held both its ports are lent to the memory port (a pending write, ATWE, is in REG and is done
+	--on the first clock after the hold)
+	at_we<=(pb_lend and MS_WR and MS_ADR(9)) when HOLD='1' and ms_st=0 else
+			'0' when HOLD='1' else
+			ATWE;
+	at_wa<=conv_integer(MS_ADR(5 downto 0)) when HOLD='1' else ATWA;
+	at_wd<=MS_WDAT(6 downto 0) when HOLD='1' else ATWD;
+	at_ra<=conv_integer(MS_ADR(5 downto 0)) when HOLD='1' else ATRS;
+	process(clk)begin
+		if(clk' event and clk='1')then
+			if(at_we='1')then
+				ATRK(at_wa)<=at_wd;
 			end if;
 		end if;
 	end process;
 	ATRS<=SPK when SPP='1' and SPE=REPOCH and SPK<LINECNT and FOL='1' else RRK when RRK<LEND else 0;
-	ATRQ<=ATWD when ATWE='1' and ATWA=ATRS else ATRK(ATRS);
+	at_rd<=ATRK(at_ra);
+	ATRQ<=ATWD when ATWE='1' and ATWA=ATRS else at_rd;
 	TRAM_ADR<=PKA when PKM='1' else RDADR(11 downto 0);
 	STRI<=0 when PFROW='1' or LINECNT=0 else LINECNT-1;
 	STEL<='1' when BLKR='0' and LINESKIP='0' and RRLA='0' and RPTR='0' and EPOCH=REPOCH
@@ -505,6 +633,112 @@ begin
 	LEND<=capROWS when capROWS>MAXLINES else MAXLINES;
 	BLANKEND<=LINECHARS*2*LEND-1;
 
+	MRAM_RDn<=MRAM_RDn_q;
+	BUS_USE<=BUS_USE_q;
+	TVRAM_ADR<=TVRAM_ADR_q;
+	TVRAM_WDAT<=TVRAM_WDAT_q;
+	TVRAM_WR<=TVRAM_WR_q;
+	stv<=
+			"00001" when STATE=ST_GETBUS else
+			"00010" when STATE=ST_RDTXT else
+			"00011" when STATE=ST_RDTXT1 else
+			"00100" when STATE=ST_WRTXT else
+			"00101" when STATE=ST_RDATR else
+			"00110" when STATE=ST_RDATR1 else
+			"00111" when STATE=ST_RDATR2 else
+			"01000" when STATE=ST_RDATR3 else
+			"01001" when STATE=ST_SETATR else
+			"01010" when STATE=ST_SETATR1 else
+			"01011" when STATE=ST_SETATR2 else
+			"01100" when STATE=ST_RELBUS else
+			"01101" when STATE=ST_WAITREL else
+			"01110" when STATE=ST_SKIPATR else
+			"01111" when STATE=ST_NOATTR else
+			"10001" when STATE=ST_BLANK else
+			"10010" when STATE=ST_BLANK1 else
+			"10011" when STATE=ST_BLANK2 else
+			"10100" when STATE=ST_NBR else
+			"10101" when STATE=ST_NBR1 else
+			"10110" when STATE=ST_NBR2 else
+			"10111" when STATE=ST_NBR3 else
+			"11000" when STATE=ST_STPCK else
+			"11001" when STATE=ST_STPCK1 else
+			"11010" when STATE=ST_BF else
+			"11011" when STATE=ST_BF1 else
+			"11100" when STATE=ST_BFE else
+			"11101" when STATE=ST_BFA else
+			"11110" when STATE=ST_PR else
+			"11111" when STATE=ST_PR1 else
+			"00000";
+	ssv_ATRCNT<=conv_std_logic_vector(ATRCNT,6);
+	ssv_LINECNT<=conv_std_logic_vector(LINECNT,7);
+	ssv_RASTER<=conv_std_logic_vector(RASTER,11);
+	ssv_capROWS<=conv_std_logic_vector(capROWS,7);
+	ssv_REQ<=conv_std_logic_vector(REQ,7);
+	ssv_REQLINE<=conv_std_logic_vector(REQLINE,11);
+	ssv_pfROWS<=conv_std_logic_vector(pfROWS,7);
+	ssv_BLKADR<=conv_std_logic_vector(BLKADR,14);
+	ssv_F0R<=conv_std_logic_vector(F0R,14);
+	ssv_F0C<=conv_std_logic_vector(F0C,14);
+	ssv_RREM<=conv_std_logic_vector(RREM,14);
+	ssv_RLR<=conv_std_logic_vector(RLR,14);
+	ssv_RSR<=conv_std_logic_vector(RSR,14);
+	ssv_RSC<=conv_std_logic_vector(RSC,14);
+	ssv_RRR<=conv_std_logic_vector(RRR,14);
+	ssv_RRC<=conv_std_logic_vector(RRC,14);
+	ssv_SPRR<=conv_std_logic_vector(SPRR,14);
+	ssv_SPRC<=conv_std_logic_vector(SPRC,14);
+	ssv_DNX<=conv_std_logic_vector(DNX,7);
+	ssv_RRK<=conv_std_logic_vector(RRK,7);
+	ssv_SPK<=conv_std_logic_vector(SPK,7);
+	ssv_STK<=conv_std_logic_vector(STK,6);
+	ssv_PKR<=conv_std_logic_vector(PKR,14);
+	ssv_ducnt<=conv_std_logic_vector(ducnt,15);
+	ssv_waitcount<=conv_std_logic_vector(waitcount,8);
+	prsv<="01" when PRS=PR_ATR else "10" when PRS=PR_SET else "00";
+	process(PSLK)begin
+		for i in 0 to ROWCAP loop
+			pslkv(i)<=PSLK(i);
+		end loop;
+	end process;
+	assert DUCLK<=32767 report "TRAMCONV: REG holds the underrun count in 15 bits" severity failure;
+	atrkv<=(ROWCAP*7-1 downto 21=>'0') & ATWE & conv_std_logic_vector(ATWA,6) & ATWD & ATRK0;
+	REG<=
+		(conv_std_logic_vector(capLN,13) xor conv_std_logic_vector(LINECLK24,13)) & "00000000000000" & TLok & (conv_std_logic_vector(FHCH,7) xor "1010000") & (conv_std_logic_vector(pfHCHR,7) xor "1010000") & TLr3 & TLr2 & TLr & conv_std_logic_vector(lnclk,13) & x"0000000" & (conv_std_logic_vector(RBYTES,8) xor x"78") & (conv_std_logic_vector(HCHR,7) xor "1010000") & SPCHRs & ATTRLENs & SETHs &
+		"00000000" & lCMD & ssv_ducnt & DUH2 & DUH & DUL & lDUTM & INRET & lVRETT & lCMDT & lDUTQ & DUSKIP & DUTH2 & DUTH & DUT &
+		PBWD & PBRA & PBWA & PBWE & pslkv & PSL & RPTR & SRPT & SBLK & PKA & PKP & ssv_PKR & PKL & PKS & PKM & PKQ &
+		ssv_STK & STP & PDQ & PDR & FATL & DUTQ & DMAONr & TXC & TXE & atrkv(447 downto 175) & CDSTADR(13 downto 12) &
+		SDSTADR(13 downto 12) & TVRAM_ADR_q(13 downto 12) & ssv_SPK(6 downto 5) & ssv_RRK(6 downto 5) &
+		ssv_DNX(6 downto 5) & ssv_SPRC(13 downto 12) & ssv_SPRR(13 downto 12) & ssv_RRC(13 downto 12) &
+		ssv_RRR(13 downto 12) & ssv_RSC(13 downto 12) & ssv_RSR(13 downto 12) & ssv_RLR(13 downto 12) &
+		ssv_RREM(13 downto 12) & ssv_F0C(13 downto 12) & ssv_F0R(13 downto 12) & ssv_BLKADR(13 downto 12) &
+		ssv_pfROWS(6 downto 5) & ssv_REQLINE(10 downto 10) & ssv_REQ(6 downto 5) & ssv_capROWS(6 downto 5) &
+		TSok(18 downto 18) & TSr3(18 downto 18) & TSr2(18 downto 18) & TSr(18 downto 18) & ssv_RASTER(10 downto 10) &
+		ssv_LINECNT(6 downto 5) & ssv_ATRCNT(5 downto 5) &
+		CDSTADR(11 downto 0) & SDSTADR(11 downto 0) & FIXATR & FIXVAL & BLKR & TVRAM_WR_q & TVRAM_WDAT_q & TVRAM_ADR_q(11 downto 0) &
+		lDMWE & lDMSPL & conv_std_logic_vector(SPRR,12) & conv_std_logic_vector(SPRC,12) & SPRB & SPRA & SPP & SPMr &
+		SPLON & SPLMa & SPLAa & conv_std_logic_vector(SPK,5) & SPE & SPAr & conv_std_logic_vector(RSR,12) & RSP & RSE &
+		conv_std_logic_vector(RSC,12) & RSB & RSA & conv_std_logic_vector(RRR,12) & RRP & RRLA &
+		conv_std_logic_vector(RRK,5) & conv_std_logic_vector(RREM,12) & RRE & conv_std_logic_vector(RRC,12) & RRB & RRA &
+		conv_std_logic_vector(RLR,12) & RLA & REPOCH & QLP & QLE & FOL & conv_std_logic_vector(F0R,12) & F0OK &
+		conv_std_logic_vector(F0C,12) & F0B & F0A & EPOCH & conv_std_logic_vector(DNX,5) & DMXF & DMAX & DMAT & DMAN &
+		DMA0 & atrkv(174 downto 0) & (AOFF xor x"0050") & RDADR & fATTR & hTMODE & hTVRMODE & hTADR & pfATTRLEN & pfATTRCOLOR &
+		pfCOLOR & pfSPCHR & pfSMODE & pfVT15 & pfVT24 & pfTEXTEN & conv_std_logic_vector(pfCHRL-CHRLMIN24,5) &
+		conv_std_logic_vector(pfROWS,5) & PFDIRTY & PFRST & PFHOLD & PFOK & '0' & PFROW & NOHOLD & HOLDONLY & XREQ &
+		conv_std_logic_vector(SINCEBND,2) & conv_std_logic_vector(BLKADR,12) & "00" & x"000000000000000000000000000000" &
+		conv_std_logic_vector(REQLINE,10) &
+		conv_std_logic_vector(REQ,5) & conv_std_logic_vector(capCHRL-CHRLMIN24,5) & conv_std_logic_vector(capROWS,5) &
+		'0' & capCPUMD & capTEXTEN & capV1S & BLANKR & BLANKD & CAPD & BNDPEND & conv_std_logic_vector(RASTER,10) &
+		pHRET & pVRET & TSok(17 downto 0) & TSr3(17 downto 0) & TSr2(17 downto 0) & TSr(17 downto 0) & TXLr3 & TXLr2 & TXLr & TEXTENr & HRETr & VRETr & BUSACKnr & MRAM_WAITr &
+		"00000" & conv_std_logic_vector(stuckcnt,9) & LINESKIP &
+		ssv_waitcount(2 downto 0) & BUS_USE_q &
+		not MRAM_RDn_q & not BUSREQi & rTMODE & rTVRMODE & lHRET & lVRET & conv_std_logic_vector(LINECNT,5) &
+		conv_std_logic_vector(CHARCNT,7) & RSTP & rCRTRST & ATRCARRY & CURATR &
+		conv_std_logic_vector(ATRCNT,5) & STXTADR & stv &
+		VT15s & VT15s1 & VT24s & VT24s1 & "00" & VMODEs & VMODEs1 & "000" & x"0000000000000000000000" &
+		ssv_waitcount(7 downto 3) & PRNO & PRLP & conv_std_logic_vector(prw,8) & PRL & prsv & PRF & conv_std_logic_vector(PRC,5) & PRX &
+		conv_std_logic_vector(rqc,2) & (conv_std_logic_vector(brg,2) xor "11") & conv_std_logic_vector(brk,4) & (conv_std_logic_vector(brt,4) xor "1111") &
+		conv_std_logic_vector(brst,2) & not BRQ & BFD & BFGO & BFDN & lBFGT & BFGT & brp;
 	BFW<='1' when capV1S='1' and rTMODE='1' and (NOHOLD='0' or HOLDONLY='1') else '0';
 	BUSREQn<='0' when BRQ='0' or (BUSREQi='0' and not (BFW='1' and STATE=ST_GETBUS)) else '1';
 	--The bus for the bytes, in CPU T (the CPU stops for 2 T more than brk counts)
@@ -519,6 +753,16 @@ begin
 			brp<='0';
 			rqc<=0;
 		elsif(clk' event and clk='1')then
+		 if(DIRSet='1')then
+			brp<=DIR(0);
+			BFGT<=DIR(1);
+			BRQ<=not DIR(6);
+			if(DIR(8)='1')then brst<=2; elsif(DIR(7)='1')then brst<=1; else brst<=0; end if;
+			brt<=conv_integer(DIR(12 downto 9) xor "1111");
+			brk<=conv_integer(DIR(16 downto 13));
+			brg<=conv_integer(DIR(18 downto 17) xor "11");
+			if(DIR(20)='1')then rqc<=2; elsif(DIR(19)='1')then rqc<=1; else rqc<=0; end if;
+		 elsif(HOLD='0')then
 			if(BUSREQi='1')then
 				rqc<=0;
 			elsif(CPUCE='1' and rqc<2)then
@@ -559,6 +803,7 @@ begin
 					end if;
 				end case;
 			end if;
+		 end if;
 		end if;
 	end process;
 	DMAREQ<=DMAT;
@@ -592,7 +837,20 @@ begin
 	variable lnv	:std_logic_vector(20 downto 0);
 	begin
 		if(clk' event and clk='1')then
-			if(ce='1')then
+			if(DIRSet='1')then
+				VMODEs1<=DIR(137);
+				VMODEs<=DIR(138);
+				VT24s1<=DIR(141);
+				VT24s<=DIR(142);
+				VT15s1<=DIR(143);
+				VT15s<=DIR(144);
+				SETHs<=DIR(1803 downto 1797);
+				ATTRLENs<=DIR(1808 downto 1804);
+				SPCHRs<=DIR(1809);
+				HCHR<=conv_integer(DIR(1816 downto 1810) xor "1010000");
+				RBYTES<=conv_integer(DIR(1824 downto 1817) xor x"78");
+				lnclk<=conv_integer(DIR(1865 downto 1853));
+			elsif(HOLD='0' and ce='1')then
 				VMODEs1<=VMODE;
 				VMODEs<=VMODEs1;
 				VT24s1<=VT24;
@@ -673,11 +931,11 @@ begin
 			BFD<='0';
 			lBFGT<='0';
 			BFDN<='0';
-			MRAM_RDn<='1';
-			BUS_USE<='0';
-			TVRAM_ADR<=(others=>'0');
-			TVRAM_WDAT<=(others=>'0');
-			TVRAM_WR<='0';
+			MRAM_RDn_q<='1';
+			BUS_USE_q<='0';
+			TVRAM_ADR_q<=(others=>'0');
+			TVRAM_WDAT_q<=(others=>'0');
+			TVRAM_WR_q<='0';
 			DONE<='0';
 			waitcount<=0;
 			LINESKIP<='0';
@@ -812,7 +1070,217 @@ begin
 			PBRA<=(others=>'0');
 			PBWD<=(others=>'0');
 		elsif(clk' event and clk='1')then
-			if(ce='1')then
+			if(DIRSet='1')then
+				case conv_integer(DIR(149 downto 145)) is
+					when 0 =>	STATE<=ST_IDLE;
+					when 1 =>	STATE<=ST_GETBUS;
+					when 2 =>	STATE<=ST_RDTXT;
+					when 3 =>	STATE<=ST_RDTXT1;
+					when 4 =>	STATE<=ST_WRTXT;
+					when 5 =>	STATE<=ST_RDATR;
+					when 6 =>	STATE<=ST_RDATR1;
+					when 7 =>	STATE<=ST_RDATR2;
+					when 8 =>	STATE<=ST_RDATR3;
+					when 9 =>	STATE<=ST_SETATR;
+					when 10 =>	STATE<=ST_SETATR1;
+					when 11 =>	STATE<=ST_SETATR2;
+					when 12 =>	STATE<=ST_RELBUS;
+					when 13 =>	STATE<=ST_WAITREL;
+					when 14 =>	STATE<=ST_SKIPATR;
+					when 15 =>	STATE<=ST_NOATTR;
+					when 17 =>	STATE<=ST_BLANK;
+					when 18 =>	STATE<=ST_BLANK1;
+					when 19 =>	STATE<=ST_BLANK2;
+					when 20 =>	STATE<=ST_NBR;
+					when 21 =>	STATE<=ST_NBR1;
+					when 22 =>	STATE<=ST_NBR2;
+					when 23 =>	STATE<=ST_NBR3;
+					when 24 =>	STATE<=ST_STPCK;
+					when 25 =>	STATE<=ST_STPCK1;
+					when 26 =>	STATE<=ST_BF;
+					when 27 =>	STATE<=ST_BF1;
+					when 28 =>	STATE<=ST_BFE;
+					when 29 =>	STATE<=ST_BFA;
+					when 30 =>	STATE<=ST_PR;
+					when 31 =>	STATE<=ST_PR1;
+					when others =>	STATE<=ST_IDLE;
+				end case;
+				STXTADR<=DIR(165 downto 150);
+				ATRCNT<=conv_integer(DIR(1260) & DIR(170 downto 166));
+				CURATR<=DIR(179 downto 171);
+				ATRCARRY<=DIR(188 downto 180);
+				rCRTRST<=DIR(189);
+				RSTP<=DIR(190);
+				CHARCNT<=conv_integer(DIR(197 downto 191));
+				LINECNT<=conv_integer(DIR(1262 downto 1261) & DIR(202 downto 198));
+				lVRET<=DIR(203);
+				lHRET<=DIR(204);
+				rTVRMODE<=DIR(205);
+				rTMODE<=DIR(206);
+				BUSREQi<=not DIR(207);
+				MRAM_RDn_q<=not DIR(208);
+				BUS_USE_q<=DIR(209);
+				waitcount<=conv_integer(DIR(45 downto 41) & DIR(212 downto 210));
+				lBFGT<=DIR(2);
+				BFDN<=DIR(3);
+				BFGO<=DIR(4);
+				BFD<=DIR(5);
+				PRX<=DIR(21);
+				PRC<=conv_integer(DIR(26 downto 22));
+				PRF<=DIR(27);
+				if(DIR(29)='1')then PRS<=PR_SET; elsif(DIR(28)='1')then PRS<=PR_ATR; else PRS<=PR_TXT; end if;
+				PRL<=DIR(30);
+				prw<=conv_integer(DIR(38 downto 31));
+				PRLP<=DIR(39);
+				PRNO<=DIR(40);
+				LINESKIP<=DIR(213);
+				stuckcnt<=conv_integer(DIR(222 downto 214));
+				MRAM_WAITr<=DIR(228);
+				BUSACKnr<=DIR(229);
+				VRETr<=DIR(230);
+				HRETr<=DIR(231);
+				TEXTENr<=DIR(232);
+				TXLr<=DIR(238 downto 233);
+				TXLr2<=DIR(244 downto 239);
+				TXLr3<=DIR(250 downto 245);
+				TSr<=DIR(1264) & DIR(268 downto 251);
+				TSr2<=DIR(1265) & DIR(286 downto 269);
+				TSr3<=DIR(1266) & DIR(304 downto 287);
+				TSok<=DIR(1267) & DIR(322 downto 305);
+				pVRET<=DIR(323);
+				pHRET<=DIR(324);
+				RASTER<=conv_integer(DIR(1263) & DIR(334 downto 325));
+				BNDPEND<=DIR(335);
+				CAPD<=DIR(336);
+				BLANKD<=DIR(337);
+				BLANKR<=DIR(338);
+				capV1S<=DIR(339);
+				capTEXTEN<=DIR(340);
+				capCPUMD<=DIR(341);
+				capROWS<=conv_integer(DIR(1269 downto 1268) & DIR(347 downto 343));
+				capCHRL<=conv_integer(DIR(352 downto 348))+CHRLMIN24;
+				REQ<=conv_integer(DIR(1271 downto 1270) & DIR(357 downto 353));
+				REQLINE<=conv_integer(DIR(1272) & DIR(367 downto 358));
+				BLKADR<=conv_integer(DIR(1276 downto 1275) & DIR(501 downto 490));
+				SINCEBND<=conv_integer(DIR(503 downto 502));
+				XREQ<=DIR(504);
+				HOLDONLY<=DIR(505);
+				NOHOLD<=DIR(506);
+				PFROW<=DIR(507);
+				PFOK<=DIR(509);
+				PFHOLD<=DIR(510);
+				PFRST<=DIR(511);
+				PFDIRTY<=DIR(512);
+				pfROWS<=conv_integer(DIR(1274 downto 1273) & DIR(517 downto 513));
+				pfCHRL<=conv_integer(DIR(522 downto 518))+CHRLMIN24;
+				pfTEXTEN<=DIR(523);
+				pfVT24<=DIR(524);
+				pfVT15<=DIR(525);
+				pfSMODE<=DIR(526);
+				pfSPCHR<=DIR(527);
+				pfCOLOR<=DIR(528);
+				pfATTRCOLOR<=DIR(529);
+				pfATTRLEN<=DIR(534 downto 530);
+				hTADR<=DIR(550 downto 535);
+				hTVRMODE<=DIR(551);
+				hTMODE<=DIR(552);
+				fATTR<=DIR(632 downto 553);
+				RDADR<=DIR(648 downto 633);
+				AOFF<=DIR(664 downto 649) xor x"0050";
+				ATRK0<=DIR(671 downto 665);
+				ATWD<=DIR(678 downto 672);
+				ATWA<=conv_integer(DIR(684 downto 679));
+				ATWE<=DIR(685);
+				DMA0<=DIR(840);
+				DMAN<=DIR(848 downto 841);
+				DMAT<=DIR(850 downto 849);
+				DMAX<=DIR(851);
+				DMXF<=DIR(852);
+				DNX<=conv_integer(DIR(1298 downto 1297) & DIR(857 downto 853));
+				EPOCH<=DIR(859 downto 858);
+				F0A<=DIR(875 downto 860);
+				F0B<=DIR(891 downto 876);
+				F0C<=conv_integer(DIR(1280 downto 1279) & DIR(903 downto 892));
+				F0OK<=DIR(904);
+				F0R<=conv_integer(DIR(1278 downto 1277) & DIR(916 downto 905));
+				FOL<=DIR(917);
+				QLE<=DIR(919 downto 918);
+				QLP<=DIR(920);
+				REPOCH<=DIR(922 downto 921);
+				RLA<=DIR(938 downto 923);
+				RLR<=conv_integer(DIR(1284 downto 1283) & DIR(950 downto 939));
+				RRA<=DIR(966 downto 951);
+				RRB<=DIR(982 downto 967);
+				RRC<=conv_integer(DIR(1292 downto 1291) & DIR(994 downto 983));
+				RRE<=DIR(996 downto 995);
+				RREM<=conv_integer(DIR(1282 downto 1281) & DIR(1008 downto 997));
+				RRK<=conv_integer(DIR(1300 downto 1299) & DIR(1013 downto 1009));
+				RRLA<=DIR(1014);
+				RRP<=DIR(1015);
+				RRR<=conv_integer(DIR(1290 downto 1289) & DIR(1027 downto 1016));
+				RSA<=DIR(1043 downto 1028);
+				RSB<=DIR(1059 downto 1044);
+				RSC<=conv_integer(DIR(1288 downto 1287) & DIR(1071 downto 1060));
+				RSE<=DIR(1073 downto 1072);
+				RSP<=DIR(1074);
+				RSR<=conv_integer(DIR(1286 downto 1285) & DIR(1086 downto 1075));
+				SPAr<=DIR(1102 downto 1087);
+				SPE<=DIR(1104 downto 1103);
+				SPK<=conv_integer(DIR(1302 downto 1301) & DIR(1109 downto 1105));
+				SPLAa<=DIR(1125 downto 1110);
+				SPLMa<=DIR(1133 downto 1126);
+				SPLON<=DIR(1134);
+				SPMr<=DIR(1142 downto 1135);
+				SPP<=DIR(1143);
+				SPRA<=DIR(1159 downto 1144);
+				SPRB<=DIR(1175 downto 1160);
+				SPRC<=conv_integer(DIR(1296 downto 1295) & DIR(1187 downto 1176));
+				SPRR<=conv_integer(DIR(1294 downto 1293) & DIR(1199 downto 1188));
+				lDMSPL<=DIR(1200);
+				lDMWE<=DIR(1202 downto 1201);
+				TVRAM_ADR_q<=DIR(1304 downto 1303) & DIR(1214 downto 1203);
+				TVRAM_WDAT_q<=DIR(1223 downto 1215);
+				TVRAM_WR_q<=DIR(1224);
+				BLKR<=DIR(1225);
+				FIXVAL<=DIR(1234 downto 1226);
+				FIXATR<=DIR(1235);
+				SDSTADR<=DIR(1306 downto 1305) & DIR(1247 downto 1236);
+				CDSTADR<=DIR(1308 downto 1307) & DIR(1259 downto 1248);
+				TXE<=DIR(1582);
+				TXC<=DIR(1583);
+				DMAONr<=DIR(1584);
+				DUTQ<=DIR(1585);
+				FATL<=DIR(1590 downto 1586);
+				PDR<=DIR(1591);
+				PDQ<=DIR(1593 downto 1592);
+				STP<=DIR(1594);
+				STK<=conv_integer(DIR(1600 downto 1595));
+				PKQ<=DIR(1601);
+				PKM<=DIR(1602);
+				PKS<=DIR(1618 downto 1603);
+				PKL<=DIR(1634 downto 1619);
+				PKR<=conv_integer(DIR(1648 downto 1635));
+				PKP<=DIR(1649);
+				PKA<=DIR(1661 downto 1650);
+				SBLK<=DIR(1662);
+				SRPT<=DIR(1663);
+				RPTR<=DIR(1664);
+				PSL<=DIR(1665);
+				for i in 0 to ROWCAP loop
+					PSLK(i)<=DIR(1666+i);
+				end loop;
+				PBWE<=DIR(1731);
+				PBWA<=DIR(1740 downto 1732);
+				PBRA<=DIR(1749 downto 1741);
+				PBWD<=DIR(1757 downto 1750);
+				TLr<=DIR(1872 downto 1866);
+				TLr2<=DIR(1879 downto 1873);
+				TLr3<=DIR(1886 downto 1880);
+				TLok<=DIR(1907 downto 1901);
+				capLN<=conv_integer(DIR(1934 downto 1922) xor conv_std_logic_vector(LINECLK24,13));
+				pfHCHR<=conv_integer(DIR(1893 downto 1887) xor "1010000");
+				FHCH<=conv_integer(DIR(1900 downto 1894) xor "1010000");
+			elsif(HOLD='0' and ce='1')then
 				MRAM_WAITr<=MRAM_WAIT;
 				BUSACKnr<=BUSACKn;
 				VRETr<=VRET;
@@ -838,7 +1306,7 @@ begin
 				if(TLr2=TLr3)then
 					TLok<=TLr3;
 				end if;
-				TVRAM_WR<='0';
+				TVRAM_WR_q<='0';
 				PBWE<='0';
 				ATWE<='0';
 				DONE<='0';
@@ -930,7 +1398,7 @@ begin
 							CDSTADR<=(others=>'0');
 							rTVRMODE<=hTVRMODE;
 							rTMODE<=hTMODE;
-							TVRAM_ADR<=(others=>'0');
+							TVRAM_ADR_q<=(others=>'0');
 							--V1S was on at VRET (the frame start is held back only then): as the
 							--restart there would have done.
 							LINECNT<=0;
@@ -979,7 +1447,7 @@ begin
 								CDSTADR<=(others=>'0');
 								rTVRMODE<=TVRMODE;
 								rTMODE<=TMODE;
-								TVRAM_ADR<=(others=>'0');
+								TVRAM_ADR_q<=(others=>'0');
 								if(V1S='1')then
 									LINECNT<=0;
 								else
@@ -1190,7 +1658,7 @@ begin
 							rTVRMODE<=TVRMODE;
 							rTMODE<=TMODE;
 							-- rCOLOR<=COLOR;
-							TVRAM_ADR<=(others=>'0');
+							TVRAM_ADR_q<=(others=>'0');
 							LINECNT<=0;
 							CURATR<=ATRCARRY;
 							RSTP<='0';
@@ -1368,15 +1836,15 @@ begin
 						elsif(BUSACKnr='0' and BUSACKn='0' and rqc=2)then
 							--(not before the CPU has seen the request: it may be stopped for the window of GVRAM and go on)
 							STATE<=ST_RDTXT;
-							BUS_USE<='1';
+							BUS_USE_q<='1';
 						end if;
 					when ST_BF =>
 						--a byte of the row, when the bus is there for it
 						BFGO<='1';
 						if(BFGT/=lBFGT)then
 							lBFGT<=BFGT;
-							BUS_USE<='1';
-							MRAM_RDn<='0';
+							BUS_USE_q<='1';
+							MRAM_RDn_q<='0';
 							RDADR<=RDA;
 							waitcount<=3;
 							STATE<=ST_BF1;
@@ -1410,8 +1878,8 @@ begin
 						end if;
 					when ST_BF1 =>
 						if(MRAM_WAITr='0')then
-							MRAM_RDn<='1';
-							BUS_USE<='0';
+							MRAM_RDn_q<='1';
+							BUS_USE_q<='0';
 							PBWE<=not (HOLDONLY or BLKR or LINESKIP);
 							PBWA<=PSL & AOFF(7 downto 0);
 							PBWD<=RDDAT;
@@ -1433,8 +1901,8 @@ begin
 					when ST_PR =>
 						--a byte of the next row
 						lBFGT<=BFGT;
-						BUS_USE<='1';
-						MRAM_RDn<='0';
+						BUS_USE_q<='1';
+						MRAM_RDn_q<='0';
 						RDADR<=RDA;
 						if(PRC=0)then
 							PRF<=FOLL;
@@ -1443,8 +1911,8 @@ begin
 						STATE<=ST_PR1;
 					when ST_PR1 =>
 						if(MRAM_WAITr='0')then
-							MRAM_RDn<='1';
-							BUS_USE<='0';
+							MRAM_RDn_q<='1';
+							BUS_USE_q<='0';
 							PBWE<='1';
 							PBWA<=(not PSL) & conv_std_logic_vector(PRC,8);
 							PBWD<=RDDAT;
@@ -1467,7 +1935,7 @@ begin
 					when ST_RDTXT =>
 						--(no read for a column past the CRTC characters: it is shown blank)
 						if(CHARCNT<HCHR and BFD='0')then
-							MRAM_RDn<='0';
+							MRAM_RDn_q<='0';
 						end if;
 						PBRA<=PSL & '0' & conv_std_logic_vector(CHARCNT,7);
 						RDADR<=RDA;
@@ -1483,21 +1951,21 @@ begin
 						end if;
 					when ST_RDTXT1 =>
 						if(rTMODE='0' or MRAM_WAITr='0' or SBLK='1' or RPTR='1' or BFD='1' or CHARCNT>=HCHR)then
-							MRAM_RDn<='1';
+							MRAM_RDn_q<='1';
 							PBWE<=not (RPTR or BFD or BLKR or LINESKIP);
 							PBWA<=PSL & '0' & conv_std_logic_vector(CHARCNT,7);
 							PBWD<=RDDAT;
-							TVRAM_ADR<=CDSTADR;
+							TVRAM_ADR_q<=CDSTADR;
 							--(a column past the CRTC characters is shown blank)
 							if (LINESKIP='1' or BLKR='1' or CHARCNT>=HCHR)then
-								TVRAM_WDAT<='0' & x"00";
+								TVRAM_WDAT_q<='0' & x"00";
 							else
-								TVRAM_WDAT<='0' & RDDAT;
+								TVRAM_WDAT_q<='0' & RDDAT;
 							end if;
 							STATE<=ST_WRTXT;
 						end if;
 					when ST_WRTXT =>
-						TVRAM_WR<='1';
+						TVRAM_WR_q<='1';
 						if(CHARCNT<LINECHARS-1)then
 							CDSTADR<=CDSTADR+x"002";
 							STATE<=ST_RDTXT;
@@ -1523,7 +1991,7 @@ begin
 						FIXVAL<='0' & x"80";
 						STATE<=ST_SETATR;
 					when ST_RDATR =>
-						MRAM_RDn<=BFD;
+						MRAM_RDn_q<=BFD;
 						PBRA<=PSL & AOFF(7 downto 0);
 						RDADR<=RDA;
 						STATE<=ST_RDATR1;
@@ -1548,7 +2016,7 @@ begin
 								when others =>
 									iATTRCUL:=80;
 							end case;
-							MRAM_RDn<='1';
+							MRAM_RDn_q<='1';
 							if (ATRCNT=iATTRLEN)then
 								ATRCNT<=0;
 								if(RDDAT(6 downto 4)="110" and STEL='1')then
@@ -1576,7 +2044,7 @@ begin
 					when ST_RDATR2 =>
 						PBRA<=PSL & AOFF(7 downto 0);
 						RDADR<=RDA;
-						MRAM_RDn<=BFD;
+						MRAM_RDn_q<=BFD;
 						STATE<=ST_RDATR3;
 						if(rTMODE='1' and BFD='0')then
 							--One cycle more, to pay back the cycle spent registering MRAM_WAIT.
@@ -1614,14 +2082,14 @@ begin
 							end if;
 							AOFF<=AOFF+2;
 							ATRCNT<=ATRCNT+1;
-							MRAM_RDn<='1';
+							MRAM_RDn_q<='1';
 							STATE<=ST_SETATR;
 						end if;
 					when ST_STPCK =>
 						if(PKM='1')then
 							PKA<=RDA(11 downto 0);
 						else
-							MRAM_RDn<=BFD;
+							MRAM_RDn_q<=BFD;
 							RDADR<=RDA;
 						end if;
 						PBRA<=PSL & AOFF(7 downto 0);
@@ -1631,7 +2099,7 @@ begin
 						end if;
 					when ST_STPCK1 =>
 						if(rTMODE='0' or MRAM_WAITr='0' or BFD='1')then
-							MRAM_RDn<='1';
+							MRAM_RDn_q<='1';
 							if(PKP='1')then
 								--row 0 of the next frame: its column, then its value
 								PKP<='0';
@@ -1673,17 +2141,17 @@ begin
 							end if;
 						end if;
 					when ST_SETATR =>
-						TVRAM_ADR<=CDSTADR;
+						TVRAM_ADR_q<=CDSTADR;
 						if(BLKR='1')then
-							TVRAM_WDAT<='0' & x"80";
+							TVRAM_WDAT_q<='0' & x"80";
 						elsif(FIXATR='1')then
-							TVRAM_WDAT<=FIXVAL;
+							TVRAM_WDAT_q<=FIXVAL;
 						else
-							TVRAM_WDAT<=CURATR;
+							TVRAM_WDAT_q<=CURATR;
 						end if;
 						--(a column past the CRTC characters: plain, as a blank row)
 						if(CHARCNT>=HCHR)then
-							TVRAM_WDAT<='0' & x"80";
+							TVRAM_WDAT_q<='0' & x"80";
 						end if;
 						STATE<=ST_SETATR1;
 						if(PRX='1' and BFGT/=lBFGT)then
@@ -1691,7 +2159,7 @@ begin
 							STATE<=ST_PR;
 						end if;
 					when ST_SETATR1 =>
-						TVRAM_WR<='1';
+						TVRAM_WR_q<='1';
 						CHARCNT<=CHARCNT+1;
 						STATE<=ST_SETATR2;
 					when ST_SETATR2 =>
@@ -1749,15 +2217,15 @@ begin
 							end if;
 						end if;
 					when ST_BLANK =>
-						TVRAM_ADR<=conv_std_logic_vector(BLKADR,TVAW);
+						TVRAM_ADR_q<=conv_std_logic_vector(BLKADR,TVAW);
 						if(BLKADR mod 2=0)then
-							TVRAM_WDAT<='0' & x"00";
+							TVRAM_WDAT_q<='0' & x"00";
 						else
-							TVRAM_WDAT<='0' & x"80";
+							TVRAM_WDAT_q<='0' & x"80";
 						end if;
 						STATE<=ST_BLANK1;
 					when ST_BLANK1 =>
-						TVRAM_WR<='1';
+						TVRAM_WR_q<='1';
 						STATE<=ST_BLANK2;
 					when ST_BLANK2 =>
 						if(BLKADR=BLANKEND)then
@@ -1775,18 +2243,18 @@ begin
 					when ST_NBR =>
 						--A row the 8257 does not move: blank, without the bus and without
 						--stepping the row address or the attribute carry.
-						TVRAM_ADR<=CDSTADR;
-						TVRAM_WDAT<='0' & x"00";
+						TVRAM_ADR_q<=CDSTADR;
+						TVRAM_WDAT_q<='0' & x"00";
 						STATE<=ST_NBR1;
 					when ST_NBR1 =>
-						TVRAM_WR<='1';
+						TVRAM_WR_q<='1';
 						STATE<=ST_NBR2;
 					when ST_NBR2 =>
-						TVRAM_ADR<=CDSTADR+"001";
-						TVRAM_WDAT<='0' & x"80";
+						TVRAM_ADR_q<=CDSTADR+"001";
+						TVRAM_WDAT_q<='0' & x"80";
 						STATE<=ST_NBR3;
 					when ST_NBR3 =>
-						TVRAM_WR<='1';
+						TVRAM_WR_q<='1';
 						if(CHARCNT<LINECHARS-1)then
 							CHARCNT<=CHARCNT+1;
 							CDSTADR<=CDSTADR+x"002";
@@ -1807,7 +2275,7 @@ begin
 						SBLK<='0';
 						RPTR<='0';
 						BUSREQi<='1';
-						BUS_USE<='0';
+						BUS_USE_q<='0';
 						stuckcnt<=0;
 						if(rTMODE='1')then
 							STATE<=ST_WAITREL;
@@ -2140,35 +2608,47 @@ begin
 			INRET<='0';
 			lDUTM<=(others=>'0');
 		elsif(clk' event and clk='1')then
-			lDUTQ<=DUTQ;
-			lCMDT<=CRTCMD;
-			lVRETT<=VRET;
-			lDUTM<=DUTM;
-			if(VRET='1' and lVRETT='0')then
-				INRET<='1';
-			elsif(DUTQ='1' or VRET='0')then
-				INRET<='0';
-			end if;
-			if(ce='1')then
-				DUTH<='0';
-				DUTH2<=DUTH;
-			end if;
-			if(CRTCMD/=lCMDT)then
-				DUT<='0';
-				--a command on the clock the set is taken skips that frame only
-				if((INRET='1' or (VRET='1' and lVRETT='0')) and not (DUTQ='1' and lDUTQ='0'))then
-					DUSKIP<='1';
-				else
-					DUSKIP<='0';
+			if(DIRSet='1')then
+				DUT<=DIR(1758);
+				DUTH<=DIR(1759);
+				DUTH2<=DIR(1760);
+				DUSKIP<=DIR(1761);
+				lDUTQ<=DIR(1762);
+				lCMDT<=DIR(1763);
+				lVRETT<=DIR(1764);
+				INRET<=DIR(1765);
+				lDUTM<=DIR(1769 downto 1766);
+			elsif(HOLD='0')then
+				lDUTQ<=DUTQ;
+				lCMDT<=CRTCMD;
+				lVRETT<=VRET;
+				lDUTM<=DUTM;
+				if(VRET='1' and lVRETT='0')then
+					INRET<='1';
+				elsif(DUTQ='1' or VRET='0')then
+					INRET<='0';
 				end if;
-			elsif(DUTM/=lDUTM or VT24s='0')then
-				DUT<='0';
-				DUSKIP<='0';
-			elsif(DUTQ='1' and lDUTQ='0')then
-				DUSKIP<='0';
-				if(DUSKIP='0' and CRTCON='1' and DUTX='1')then
-					DUT<='1';
-					DUTH<='1';
+				if(ce='1')then
+					DUTH<='0';
+					DUTH2<=DUTH;
+				end if;
+				if(CRTCMD/=lCMDT)then
+					DUT<='0';
+					--a command on the clock the set is taken skips that frame only
+					if((INRET='1' or (VRET='1' and lVRETT='0')) and not (DUTQ='1' and lDUTQ='0'))then
+						DUSKIP<='1';
+					else
+						DUSKIP<='0';
+					end if;
+				elsif(DUTM/=lDUTM or VT24s='0')then
+					DUT<='0';
+					DUSKIP<='0';
+				elsif(DUTQ='1' and lDUTQ='0')then
+					DUSKIP<='0';
+					if(DUSKIP='0' and CRTCON='1' and DUTX='1')then
+						DUT<='1';
+						DUTH<='1';
+					end if;
 				end if;
 			end if;
 		end if;
@@ -2182,26 +2662,34 @@ begin
 			ducnt<=0;
 			lCMD<='0';
 		elsif(clk' event and clk='1')then
-			lCMD<=CRTCMD;
-			if(V1SN='0')then
-				DUH<='0';
-				DUH2<='0';
-			elsif(ce='1')then
-				DUH<='0';
-				DUH2<=DUH;
-			end if;
-			if(CRTCMD/=lCMD or capV1S='0' or V1S='0')then
-				DUL<='0';
-				ducnt<=0;
-			elsif(CRTCON='0' or DMAON='1' or DMA0='0')then
-				--a frame the 8257 does not move (just after a restart) asks for nothing: no underrun
-				ducnt<=0;
-			elsif(DUL='0' and VRET='0')then
-				if(ducnt>=dulim-1)then
-					DUL<='1';
-					DUH<='1';
-				else
-					ducnt<=ducnt+1;
+			if(DIRSet='1')then
+				DUL<=DIR(1770);
+				DUH<=DIR(1771);
+				DUH2<=DIR(1772);
+				ducnt<=conv_integer(DIR(1787 downto 1773));
+				lCMD<=DIR(1788);
+			elsif(HOLD='0')then
+				lCMD<=CRTCMD;
+				if(V1SN='0')then
+					DUH<='0';
+					DUH2<='0';
+				elsif(ce='1')then
+					DUH<='0';
+					DUH2<=DUH;
+				end if;
+				if(CRTCMD/=lCMD or capV1S='0' or V1S='0')then
+					DUL<='0';
+					ducnt<=0;
+				elsif(CRTCON='0' or DMAON='1' or DMA0='0')then
+					--a frame the 8257 does not move (just after a restart) asks for nothing: no underrun
+					ducnt<=0;
+				elsif(DUL='0' and VRET='0')then
+					if(ducnt>=dulim-1)then
+						DUL<='1';
+						DUH<='1';
+					else
+						ducnt<=ducnt+1;
+					end if;
 				end if;
 			end if;
 		end if;

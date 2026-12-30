@@ -81,7 +81,15 @@ port(
 	PH15	:in std_logic;	-- '1' in 15kHz timing: take the text clock phase
 	PH24	:in std_logic;	-- '1' in 24kHz timing: the same, using the 24kHz text clock
 	L200	:in std_logic;	-- '1' in 200-line modes: the screen reads every other line
-	HRET	:in std_logic	-- '1' in the horizontal retrace
+	HRET	:in std_logic;	-- '1' in the horizontal retrace
+
+	--Save and restore: while HOLD is '1' every register keeps its value, REG shows
+	--them all, and DIRSet, given while HOLD is '1', loads back what REG showed (DIR is
+	--not checked). All zero in REG is harmless.
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(43 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(43 downto 0)	:=(others=>'0')
 );
 end GVWAIT;
 
@@ -174,48 +182,76 @@ begin
 			lhret<='0';
 			ln<='0';
 		elsif(clk' event and clk='1')then
-			lsel<=SEL;
-			lhret<=HRET;
-			lfsr<=lfsr(14 downto 0) & (lfsr(15) xor lfsr(13) xor lfsr(12) xor lfsr(10));
-			if(HRET='1' and lhret='0')then
-				ln<=not ln;
-			end if;
-			if(ce_f='1')then
-				--Both wrap at 65536: ph+step is below 131072 and nph+rnd within -2304 to 67838.
-				nph:=to_unsigned(ph,16)+to_unsigned(step,16);
-				ph<=to_integer(nph);
-				jph:=unsigned(signed(nph)+to_signed(rnd,16));
-				if(jph<wid)then
-					phlow<='1';
-				else
-					phlow<='0';
+			if(DIRSet='1')then
+				cnt<=to_integer(unsigned(DIR(2 downto 0)));
+				lsel<=DIR(3);
+				done<=DIR(4);
+				lret<=DIR(5);
+				ph<=to_integer(unsigned(DIR(21 downto 6)));
+				phlow<=DIR(22);
+				phlb<=DIR(23);
+				lhit2<=DIR(24);
+				lhit<=DIR(25);
+				lhret<=DIR(26);
+				ln<=DIR(27);
+				lfsr<=DIR(43 downto 28) xor x"ACE1";
+			elsif(HOLD='0')then
+				lsel<=SEL;
+				lhret<=HRET;
+				lfsr<=lfsr(14 downto 0) & (lfsr(15) xor lfsr(13) xor lfsr(12) xor lfsr(10));
+				if(HRET='1' and lhret='0')then
+					ln<=not ln;
 				end if;
-				if(nph<widb)then
-					phlb<='1';
-				else
-					phlb<='0';
-				end if;
-			end if;
-			if(SEL='1' and lsel='0')then
-				lret<=VRTC;
-				lhit<=phhit;
-				lhit2<=ph2;
-			end if;
-			if(SEL='0')then
-				cnt<=0;
-				done<='0';
-			elsif(ce_f='1' and M1W='0')then
-				if(en='1' and cnt<target and done='0')then
-					if(QWAIT='0')then
-						cnt<=cnt+1;
+				if(ce_f='1')then
+					--Both wrap at 65536: ph+step is below 131072 and nph+rnd within -2304 to 67838.
+					nph:=to_unsigned(ph,16)+to_unsigned(step,16);
+					ph<=to_integer(nph);
+					jph:=unsigned(signed(nph)+to_signed(rnd,16));
+					if(jph<wid)then
+						phlow<='1';
+					else
+						phlow<='0';
 					end if;
-				else
-					done<='1';
+					if(nph<widb)then
+						phlb<='1';
+					else
+						phlb<='0';
+					end if;
+				end if;
+				if(SEL='1' and lsel='0')then
+					lret<=VRTC;
+					lhit<=phhit;
+					lhit2<=ph2;
+				end if;
+				if(SEL='0')then
+					cnt<=0;
+					done<='0';
+				elsif(ce_f='1' and M1W='0')then
+					if(en='1' and cnt<target and done='0')then
+						if(QWAIT='0')then
+							cnt<=cnt+1;
+						end if;
+					else
+						done<='1';
+					end if;
 				end if;
 			end if;
 		end if;
 	end process;
 
 	WAITn<='0' when SEL='1' and en='1' and cnt<target and done='0' else '1';
+
+	REG<=(lfsr xor x"ACE1") &
+		ln &
+		lhret &
+		lhit &
+		lhit2 &
+		phlb &
+		phlow &
+		std_logic_vector(to_unsigned(ph,16)) &
+		lret &
+		done &
+		lsel &
+		std_logic_vector(to_unsigned(cnt,3));
 
 end rtl;

@@ -40,7 +40,12 @@ port(
 	rstn	:in std_logic;
 	ce		:in std_logic := '1';
 
-	HIVT	:in integer range 0 to HUWMAX-1	:=HIV24	-- retrace characters of a line in 24kHz or 15kHz timing
+	HIVT	:in integer range 0 to HUWMAX-1	:=HIV24;	-- retrace characters of a line in 24kHz or 15kHz timing
+
+	--Save and restore: while HOLD is '1' every register keeps its value. None is
+	--saved: they delay the syncs and the display enable to the video out (9 dots);
+	--HRTC and VRTC come from the counters, not from them.
+	HOLD	:in std_logic	:='0'
 );
 end synccont2;
 
@@ -101,7 +106,7 @@ begin
 			VISIBLE<='0';
 			VIDEN<='0';
 		elsif(clk' event and clk='1')then
-		 if(ce='1')then
+		 if(HOLD='0' and ce='1')then
 			HSYNC<=HSYNCB(0);
 			VSYNC<=VSYNCB(0);
 			VISIBLE<=VISIBLEB(0);

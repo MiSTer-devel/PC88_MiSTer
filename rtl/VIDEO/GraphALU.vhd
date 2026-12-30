@@ -41,7 +41,15 @@ port(
 	LASTDo2	:out std_logic_vector(7 downto 0);
 
 	clk		:in std_logic;
-	rstn	:in std_logic
+	rstn	:in std_logic;
+
+	--Save and restore: while HOLD is '1' every register keeps its value, REG shows
+	--them all (LASTD0, LASTD1, LASTD2 from bit 0), and DIRSet, given while HOLD is '1', loads
+	--back what REG showed (DIR is not checked).
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(23 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(23 downto 0)	:=(others=>'0')
 );
 end GraphALU;
 
@@ -72,13 +80,18 @@ begin
 			LASTD1<=(others=>'0');
 			LASTD2<=(others=>'0');
 		elsif(clk' event and clk='1')then
-			if(CS='1' and RDn='0')then
+			if(DIRSet='1')then
+				LASTD0<=DIR(7 downto 0);
+				LASTD1<=DIR(15 downto 8);
+				LASTD2<=DIR(23 downto 16);
+			elsif(HOLD='0' and CS='1' and RDn='0')then
 				LASTD0<=RDDAT0;
 				LASTD1<=RDDAT1;
 				LASTD2<=RDDAT2;
 			end if;
 		end if;
 	end process;
+	REG<=LASTD2 & LASTD1 & LASTD0;
 	
 	process(wGVAM,wGDM,wALU0,wALU1,wALU2,RDDAT0,RDDAT1,RDDAT2,wLD0,wLD1,wLD2,CPUWD)begin
 		if(wGVAM='1')then
