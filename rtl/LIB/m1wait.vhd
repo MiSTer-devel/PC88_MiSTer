@@ -18,7 +18,14 @@ port(
 
 	clk		:in std_logic;
 	ce_f	:in std_logic;
-	rstn	:in std_logic
+	rstn	:in std_logic;
+
+	--Save and restore: while HOLD is '1' every register keeps its value, REG shows
+	--them all, and DIRSet loads DIR back. All zero in REG is a state it can hold.
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(0 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(0 downto 0)	:=(others=>'0')
 );
 end M1WAIT;
 
@@ -32,14 +39,20 @@ begin
 		if(rstn='0')then
 			done<='0';
 		elsif(clk' event and clk='1')then
-			if(sel='0')then
-				done<='0';
-			elsif(ce_f='1' and OTHERWAIT='0')then
-				done<='1';
+			if(DIRSet='1')then
+				done<=DIR(0);
+			elsif(HOLD='0')then
+				if(sel='0')then
+					done<='0';
+				elsif(ce_f='1' and OTHERWAIT='0')then
+					done<='1';
+				end if;
 			end if;
 		end if;
 	end process;
 
 	WAITn<='0' when sel='1' and done='0' and OTHERWAIT='0' and en='1' else '1';
+
+	REG(0)<=done;
 
 end rtl;

@@ -23,41 +23,54 @@ port(
 
 	clk		:in std_logic;
 	rstn	:in std_logic;
-	ce		:in std_logic := '1'
+	ce		:in std_logic := '1';
+	--Save and restore: while HOLD is '1' every register keeps its value, REG shows
+	--them all (the 8 bits from bit 0, then lWRn), and DIRSet loads DIR back.
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(8 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(8 downto 0)	:=(others=>'0')
 );
 end IO_WRS;
 
 architecture MAIN of IO_WRS is
 signal	IOWRn	:std_logic;
 signal	lWRn	:std_logic;
+signal	b		:std_logic_vector(7 downto 0);
 begin
 
 	IOWRn<=IORQn or WRn;
 
 	process(clk,rstn)begin
 		if(rstn='0')then
-			bit7<='0';
-			bit6<='0';
-			bit5<='0';
-			bit4<='0';
-			bit3<='0';
-			bit2<='0';
-			bit1<='0';
-			bit0<='0';
+			b(7)<='0';
+			b(6)<='0';
+			b(5)<='0';
+			b(4)<='0';
+			b(3)<='0';
+			b(2)<='0';
+			b(1)<='0';
+			b(0)<='0';
 		elsif(clk' event and clk='1')then
-			if(ce='1')then
+			if(DIRSet='1')then
+				b<=DIR(7 downto 0);
+				lWRn<=DIR(8);
+			elsif(HOLD='0' and ce='1')then
 				if(ADR=IOADR and IOWRn='0' and lWRn='1')then
-					bit7<=DAT(7);
-					bit6<=DAT(6);
-					bit5<=DAT(5);
-					bit4<=DAT(4);
-					bit3<=DAT(3);
-					bit2<=DAT(2);
-					bit1<=DAT(1);
-					bit0<=DAT(0);
+					b(7)<=DAT(7);
+					b(6)<=DAT(6);
+					b(5)<=DAT(5);
+					b(4)<=DAT(4);
+					b(3)<=DAT(3);
+					b(2)<=DAT(2);
+					b(1)<=DAT(1);
+					b(0)<=DAT(0);
 				end if;
 				lWRn<=IOWRn;
 			end if;
 		end if;
 	end process;
+	bit7<=b(7); bit6<=b(6); bit5<=b(5); bit4<=b(4);
+	bit3<=b(3); bit2<=b(2); bit1<=b(1); bit0<=b(0);
+	REG<=lWRn & b;
 end MAIN;

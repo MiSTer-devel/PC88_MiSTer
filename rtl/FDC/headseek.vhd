@@ -1,5 +1,6 @@
 LIBRARY	IEEE;
 USE	IEEE.STD_LOGIC_1164.ALL;
+USE	IEEE.NUMERIC_STD.ALL;
 USE	IEEE.STD_LOGIC_UNSIGNED.ALL;
 
 entity headseek is
@@ -27,7 +28,14 @@ port(
 	
 	sft			:in std_logic;
 	clk			:in std_logic;
-	rstn		:in std_logic
+	rstn		:in std_logic;
+
+	-- save and restore: while HOLD is '1' every register keeps its value; REG has them all
+	-- (the layout is in REG<= below), and DIRSet loads DIR back
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(75-1 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(75-1 downto 0)	:=(others=>'0')
 );
 end headseek;
 
@@ -65,14 +73,19 @@ signal	wsetcount	:integer range 0 to maxset;
 signal	seekerrb	:std_logic;
 signal	busyb		:std_logic;
 
+signal	reachtrack_ss	:std_logic;	-- reachtrack, read back by the save and restore
+signal	seek_ss	:std_logic;	-- seek, read back by the save and restore
 begin
+	reachtrack<=reachtrack_ss;
+	seek<=seek_ss;
+
 
 	process(clk,rstn)begin
 		if(rstn='0')then
 			current<=0;
 			movedir<='1';
 			move<='0';
-			reachtrack<='0';
+			reachtrack_ss<='0';
 			seekerrb<='0';
 			if(initseek=0)then
 				busyb<='0';
@@ -84,7 +97,7 @@ begin
 				state<=ST_INIWAIT;
 			end if;
 		elsif(clk' event and clk='1')then
-			reachtrack<='0';
+			reachtrack_ss<='0';
 			move<='0';
 			if(init='1')then
 				STATE<=ST_INIWAIT;
@@ -127,7 +140,7 @@ begin
 				if(destset='1')then
 					seekerrb<='0';
 					if(current=desttrack)then
-						reachtrack<='1';
+						reachtrack_ss<='1';
 						state<=ST_NOP;
 						busyb<='1';
 					else
@@ -162,7 +175,7 @@ begin
 					if(wsetcount>0)then
 						wsetcount<=wsetcount-1;
 					else
-						reachtrack<='1';
+						reachtrack_ss<='1';
 						busyb<='0';
 						state<=ST_IDLE;
 					end if;
@@ -170,12 +183,32 @@ begin
 			when others=>
 				state<=ST_IDLE;
 			end case;
+					-- save and restore: last, so this wins
+			if(DIRSet='1')then
+				if(to_integer(unsigned(DIR(30 downto 0)))>(maxtrack)-(0))then current<=0; else current<=to_integer(unsigned(DIR(30 downto 0)))+(0); end if;
+				movedir<=DIR(31);
+				move<=DIR(32);
+				reachtrack_ss<=DIR(33);
+				seekerrb<=DIR(34);
+				busyb<=DIR(35);
+				case to_integer(unsigned(DIR(38 downto 36))) is when 1 => state<=ST_INIOUT; when 2 => state<=ST_INIERR; when 3 => state<=ST_IDLE; when 4 => state<=ST_CONTROL; when 5 => state<=ST_WAITSET; when 6 => state<=ST_NOP; when 0 => state<=ST_INIWAIT; when others => state<=ST_IDLE; end case;
+				if(to_integer(unsigned(DIR(69 downto 39)))>(maxset)-(0))then wsetcount<=0; else wsetcount<=to_integer(unsigned(DIR(69 downto 39)))+(0); end if;
+			elsif(HOLD='1')then
+				current<=current;
+				movedir<=movedir;
+				move<=move;
+				reachtrack_ss<=reachtrack_ss;
+				seekerrb<=seekerrb;
+				busyb<=busyb;
+				state<=state;
+				wsetcount<=wsetcount;
+			end if;
 		end if;
 	end process;
 	
 	process(clk,rstn)begin
 		if(rstn='0')then
-			seek<='1';
+			seek_ss<='1';
 			curdir<='0';
 			movestate<=MS_IDLE;
 		elsif(clk' event and clk='1')then
@@ -185,10 +218,10 @@ begin
 			elsif(sft='1')then
 				case movestate is
 				when MS_SEEKON =>
-					seek<='0';
+					seek_ss<='0';
 					movestate<=MS_SEEKOFF;
 				when MS_SEEKOFF =>
-					seek<='1';
+					seek_ss<='1';
 					movestate<=MS_SEEKWAIT;
 				--a step takes four sft periods, (16-SRT)*2 ms as on the uPD765 at 4 MHz
 				when MS_SEEKWAIT =>
@@ -198,6 +231,16 @@ begin
 				when others =>
 					movestate<=MS_IDLE;
 				end case;
+			end if;
+					-- save and restore: last, so this wins
+			if(DIRSet='1')then
+				seek_ss<=DIR(70);
+				curdir<=DIR(71);
+				case to_integer(unsigned(DIR(74 downto 72))) is when 1 => movestate<=MS_SEEKON; when 2 => movestate<=MS_SEEKOFF; when 3 => movestate<=MS_SEEKWAIT; when 4 => movestate<=MS_SEEKWAIT2; when others => movestate<=MS_IDLE; end case;
+			elsif(HOLD='1')then
+				seek_ss<=seek_ss;
+				curdir<=curdir;
+				movestate<=movestate;
 			end if;
 		end if;
 	end process;
@@ -212,6 +255,17 @@ begin
 	busy<=	'1' when destset='1' else
 				'1' when init='1' else
 				busyb;
+	REG(72+3-1 downto 0)<=std_logic_vector(to_unsigned(movestate_t'pos(movestate),3)) &
+		curdir &
+		seek_ss &
+		std_logic_vector(to_unsigned(wsetcount-(0),31)) &
+		std_logic_vector(to_unsigned(state_t'pos(state),3)) &
+		busyb &
+		seekerrb &
+		reachtrack_ss &
+		move &
+		movedir &
+		std_logic_vector(to_unsigned(current-(0),31));
 end rtl;
 				
 			

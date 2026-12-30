@@ -1,5 +1,6 @@
 LIBRARY	IEEE;
 USE	IEEE.STD_LOGIC_1164.ALL;
+USE	IEEE.NUMERIC_STD.ALL;
 USE	IEEE.STD_LOGIC_UNSIGNED.ALL;
 
 entity mfmdem is
@@ -24,7 +25,14 @@ port(
 	curlen	:out integer range 0 to bwidth*2;
 	
 	clk		:in std_logic;
-	rstn	:in std_logic
+	rstn	:in std_logic;
+
+	-- save and restore: while HOLD is '1' every register keeps its value; REG has them all
+	-- (the layout is in REG<= below), and DIRSet loads DIR back
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(180-1 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(180-1 downto 0)	:=(others=>'0')
 );
 end mfmdem;
 
@@ -45,7 +53,16 @@ signal	lastd,lasti	:std_logic;
 constant chksync	:integer :=40;
 signal	synccount	:integer range 0 to chksync-1;
 
+signal	RXDAT_ss	:std_logic_vector(7 downto 0);	-- RXDAT, read back by the save and restore
+signal	RXED_ss	:std_logic;	-- RXED, read back by the save and restore
+signal	DetMC2_ss	:std_logic;	-- DetMC2, read back by the save and restore
+signal	DetMA1_ss	:std_logic;	-- DetMA1, read back by the save and restore
 begin
+	RXDAT<=RXDAT_ss;
+	RXED<=RXED_ss;
+	DetMC2<=DetMC2_ss;
+	DetMA1<=DetMA1_ss;
+
 	process(clk,rstn)begin
 		if(rstn='0')then
 			ldatin<=(others=>'1');
@@ -58,6 +75,14 @@ begin
 				dpulse<='1';
 			end if;
 			ldatin<=ldatin(2 downto 0) & datin;
+					-- save and restore: last, so this wins
+			if(DIRSet='1')then
+				ldatin<=DIR(3 downto 0);
+				dpulse<=DIR(4);
+			elsif(HOLD='1')then
+				ldatin<=ldatin;
+				dpulse<=dpulse;
+			end if;
 		end if;
 	end process;
 	
@@ -136,6 +161,26 @@ begin
 					end if;
 				end if;
 			end if;
+					-- save and restore: last, so this wins
+			if(DIRSet='1')then
+				nodat<=DIR(5);
+				if(to_integer(unsigned(DIR(36 downto 6)))>(bwidth*2)-(0))then lencount<=0; else lencount<=to_integer(unsigned(DIR(36 downto 6)))+(0); end if;
+				if(to_integer(unsigned(DIR(67 downto 37)))>(bwidth*2)-(0))then curwidth<=0; else curwidth<=to_integer(unsigned(DIR(67 downto 37)))+(0); end if;
+				datum<=DIR(68);
+				sft<=DIR(69);
+				lastd<=DIR(70);
+				lasti<=DIR(71);
+				if(to_integer(unsigned(DIR(102 downto 72)))>(chksync-1)-(0))then synccount<=0; else synccount<=to_integer(unsigned(DIR(102 downto 72)))+(0); end if;
+			elsif(HOLD='1')then
+				nodat<=nodat;
+				lencount<=lencount;
+				curwidth<=curwidth;
+				datum<=datum;
+				sft<=sft;
+				lastd<=lastd;
+				lasti<=lasti;
+				synccount<=synccount;
+			end if;
 		end if;
 	end process;
 	
@@ -152,22 +197,30 @@ begin
 				datsft<=datsft(30 downto 0) & datum;
 			end if;
 			lsft<=sft;
+					-- save and restore: last, so this wins
+			if(DIRSet='1')then
+				datsft<=DIR(134 downto 103);
+				lsft<=DIR(135);
+			elsif(HOLD='1')then
+				datsft<=datsft;
+				lsft<=lsft;
+			end if;
 		end if;
 	end process;
 	
 	process(clk,rstn)begin
 		if(rstn='0')then
-			RXDAT<=(others=>'0');
-			RXED<='0';
-			DetMC2<='0';
-			DetMA1<='0';
+			RXDAT_ss<=(others=>'0');
+			RXED_ss<='0';
+			DetMC2_ss<='0';
+			DetMA1_ss<='0';
 			mfmsync<='0';
 			charcount<=0;
 			daterr<='0';
 		elsif(clk' event and clk='1')then
-			RXED<='0';
-			DetMC2<='0';
-			DetMA1<='0';
+			RXED_ss<='0';
+			DetMC2_ss<='0';
+			DetMA1_ss<='0';
 			daterr<='0';
 			if(break='1' or init='1')then
 				mfmsync<='0';
@@ -181,28 +234,65 @@ begin
 				if(datsft(15 downto 0)="0100010010001001")then
 					mfmsync<='1';
 					charcount<=0;
-					DetMA1<='1';
-					RXED<='1';
+					DetMA1_ss<='1';
+					RXED_ss<='1';
 				elsif(datsft="01010010001001000101001000100100")then
 					mfmsync<='1';
 					charcount<=0;
-					DetMC2<='1';
-					RXED<='1';
+					DetMC2_ss<='1';
+					RXED_ss<='1';
 				elsif(mfmsync='1')then
 					if(charcount=15)then
-						RXED<='1';
+						RXED_ss<='1';
 						charcount<=0;
 					else
 						charcount<=charcount+1;
 					end if;
 				end if;
-				RXDAT<=datsft(14) & datsft(12) & datsft(10) & datsft(8) & datsft(6) & datsft(4) & datsft(2) & datsft(0);
+				RXDAT_ss<=datsft(14) & datsft(12) & datsft(10) & datsft(8) & datsft(6) & datsft(4) & datsft(2) & datsft(0);
+			end if;
+					-- save and restore: last, so this wins
+			if(DIRSet='1')then
+				RXDAT_ss<=DIR(143 downto 136);
+				RXED_ss<=DIR(144);
+				DetMC2_ss<=DIR(145);
+				DetMA1_ss<=DIR(146);
+				mfmsync<=DIR(147);
+				if(to_integer(unsigned(DIR(178 downto 148)))>(15)-(0))then charcount<=0; else charcount<=to_integer(unsigned(DIR(178 downto 148)))+(0); end if;
+				daterr<=DIR(179);
+			elsif(HOLD='1')then
+				RXDAT_ss<=RXDAT_ss;
+				RXED_ss<=RXED_ss;
+				DetMC2_ss<=DetMC2_ss;
+				DetMA1_ss<=DetMA1_ss;
+				mfmsync<=mfmsync;
+				charcount<=charcount;
+				daterr<=daterr;
 			end if;
 		end if;
 	end process;
 	
 	broken<=daterr;
 	
+	REG(179+1-1 downto 0)<=daterr &
+		std_logic_vector(to_unsigned(charcount-(0),31)) &
+		mfmsync &
+		DetMA1_ss &
+		DetMC2_ss &
+		RXED_ss &
+		RXDAT_ss &
+		lsft &
+		datsft &
+		std_logic_vector(to_unsigned(synccount-(0),31)) &
+		lasti &
+		lastd &
+		sft &
+		datum &
+		std_logic_vector(to_unsigned(curwidth-(0),31)) &
+		std_logic_vector(to_unsigned(lencount-(0),31)) &
+		nodat &
+		dpulse &
+		ldatin;
 end rtl;
 
 				

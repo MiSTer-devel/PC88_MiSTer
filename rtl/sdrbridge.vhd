@@ -18,6 +18,9 @@ use IEEE.std_logic_1164.all;
 --it), that access does not count as done for the line raised again later.
 --ADRREAD: also read whenever ADR changes while WR is low (FDemu reads
 --without a request).
+--Save and restore: while HOLD is '1' the registers keep their value; REG is, from
+--bit 0, REQb, BUSY, PEND, DONER, DONEW, BYREQ, WRb, WDATb, RDATb, ADRb, AWIDTH unused bits (0), and
+--DIRSet loads DIR back. All zero is the idle state (with the ACK side at '0').
 entity sdrbridge is
 generic(
 	AWIDTH	:integer	:=25;
@@ -39,7 +42,12 @@ port(
 	ACKRDAT	:in std_logic_vector(15 downto 0);
 
 	clk		:in std_logic;
-	rstn	:in std_logic
+	rstn	:in std_logic;
+
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(2*AWIDTH+38 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(2*AWIDTH+38 downto 0)	:=(others=>'0')
 );
 end sdrbridge;
 
@@ -73,6 +81,18 @@ begin
 			WDATb<=(others=>'0');
 			RDATb<=(others=>'0');
 		elsif(clk' event and clk='1')then
+		 if(DIRSet='1')then
+			REQb<=DIR(0);
+			BUSY<=DIR(1);
+			PEND<=DIR(2);
+			DONER<=DIR(3);
+			DONEW<=DIR(4);
+			BYREQ<=DIR(5);
+			WRb<=DIR(6);
+			WDATb<=DIR(22 downto 7);
+			RDATb<=DIR(38 downto 23);
+			ADRb<=DIR(AWIDTH+38 downto 39);
+		 elsif(HOLD='0')then
 			if(PEND='1')then
 				REQb<=not REQb;
 				PEND<='0';
@@ -111,6 +131,7 @@ begin
 			if(WR='0')then
 				DONEW<='0';
 			end if;
+		 end if;
 		end if;
 	end process;
 
@@ -121,5 +142,6 @@ begin
 	REQWR<=WRb;
 	REQWDAT<=WDATb;
 	RDAT<=RDATb;
+	REG<=(AWIDTH-1 downto 0=>'0') & ADRb & RDATb & WDATb & WRb & BYREQ & DONEW & DONER & PEND & BUSY & REQb;
 
 end rtl;

@@ -1,5 +1,6 @@
 LIBRARY	IEEE,WORK;
 	USE	IEEE.STD_LOGIC_1164.ALL;
+	USE	IEEE.STD_LOGIC_ARITH.ALL;
 	USE	IEEE.STD_LOGIC_UNSIGNED.ALL;
 	USE	WORK.addressmap_pkg.ALL;
 
@@ -94,7 +95,31 @@ ENTITY SDRAMCde0cvDEMU2 IS
 		CLOCKM			:in std_logic;
 		
 		memclk			:in std_logic;
-		rstn				:in std_logic
+		rstn				:in std_logic;
+
+		--Save and restore. The engine (the pins, STATE, the slot count, the init and
+		--VREAD2W1) always runs; while HOLD is '1' the side that takes the requests (their
+		--registers, the read data and the CPU clock shifts) keeps its value, and the
+		--scheduler sees no job, so the engine only refreshes. HOLD may rise only where
+		--SS_OK is '1' on the edge before, and is released after a multiple of 19 held
+		--edges, so the slot count is the one it froze on (after a load: where CLKCNT is the one of the save). REG is that side (the layout is
+		--in REG<= below; CPURSTn inverted, so all zero is a state that runs), DIRSet loads
+		--DIR back. While held, SS_MREQ asks the engine for one 16-bit word a round in
+		--window 1 (as the disk emulator): taken in slot 18, the word in slot 2,
+		--SS_MACK high for the clock after slot 6 with SS_MRDAT for a read.
+		HOLD			:in std_logic	:='0';
+		REG				:out std_logic_vector(6*AWIDTH+265 downto 0);
+		DIRSet			:in std_logic	:='0';
+		DIR				:in std_logic_vector(6*AWIDTH+265 downto 0)	:=(others=>'0');
+		SS_OK			:out std_logic;
+		SS_QUIET		:out std_logic;	--no job, no wait, no request pending or starting: a save waits for it
+		SS_MREQ			:in std_logic	:='0';
+		SS_MWR			:in std_logic	:='0';
+		SS_MADR			:in std_logic_vector(AWIDTH-1 downto 0)	:=(others=>'0');
+		SS_MWDAT		:in std_logic_vector(15 downto 0)	:=(others=>'0');
+		SS_MRDAT		:out std_logic_vector(15 downto 0);
+		SS_MACK			:out std_logic;
+		CLKCNT			:out std_logic_vector(4 downto 0)	-- the slot count (0 to 18): a load resumes on the one of the save
 	);
 end SDRAMCde0cvDEMU2;
 
@@ -118,7 +143,9 @@ type state_t is (
 	ST_FECREAD,
 	ST_FECWRITE,
 	ST_SNDREAD,
-	ST_SNDWRITE
+	ST_SNDWRITE,
+	ST_SSREAD,
+	ST_SSWRITE
 );
 signal	STATE,lSTATE	:state_t;
 
@@ -217,8 +244,43 @@ signal	CLKSFT		:std_logic_vector(18 downto 0);
 signal	SUBCSFT		:std_logic_vector(18 downto 0);
 signal	nextsubc	:std_logic_vector(18 downto 0);
 signal	nextcpuc	:std_logic_vector(18 downto 0);
+-- save and restore
+signal	jCPU,jSUB,jVID,jFDE,jFEC,jSND	:integer range 0 to 2;	-- the jobs as the scheduler sees them
+signal	ss_madrb	:std_logic_vector(AWIDTH-1 downto 0);
+signal	ss_mwdatb	:std_logic_vector(15 downto 0);
+-- a job from its number (3 is out of range: none)
+function tojob(v :std_logic_vector) return integer is
 begin
+	if(conv_integer(v)>2)then return JOB_NOP; else return conv_integer(v); end if;
+end tojob;
+-- the outputs the save and restore reads back (VHDL-93 does not read an out port)
+signal	CPURSTnb	:std_logic;
+signal	ALURD0b	:std_logic_vector(7 downto 0);
+signal	ALURD1b	:std_logic_vector(7 downto 0);
+signal	ALURD2b	:std_logic_vector(7 downto 0);
+signal	CPURDATb	:std_logic_vector(7 downto 0);
+signal	MRAMDATb	:std_logic_vector(7 downto 0);
+signal	SNDRDATb	:std_logic_vector(7 downto 0);
+signal	FDERDATb	:std_logic_vector(15 downto 0);
+signal	FECRDATb	:std_logic_vector(15 downto 0);
+signal	VIDDAT0b	:std_logic_vector(7 downto 0);
+signal	VIDDAT1b	:std_logic_vector(7 downto 0);
+signal	VIDDAT2b	:std_logic_vector(7 downto 0);
+begin
+	CPURSTn<=CPURSTnb;
+	ALURD0<=ALURD0b;
+	ALURD1<=ALURD1b;
+	ALURD2<=ALURD2b;
+	CPURDAT<=CPURDATb;
+	MRAMDAT<=MRAMDATb;
+	SNDRDAT<=SNDRDATb;
+	FDERDAT<=FDERDATb;
+	FECRDAT<=FECRDATb;
+	VIDDAT0<=VIDDAT0b;
+	VIDDAT1<=VIDDAT1b;
+	VIDDAT2<=VIDDAT2b;
 	assert INITR_TIMES<=REFINT-1 report "REFCNT is too narrow for the init refreshes" severity failure;
+	assert REFINT-1<=255 report "REFCNT is saved in 8 bits (REG 49 downto 42)" severity failure;
 	
 	monout<="00000001" when STATE=ST_REFRSH else
 			"00000010" when STATE=ST_READ or STATE=ST_READ2 else
@@ -230,6 +292,48 @@ begin
 			"10000000" when STATE=ST_SUBWRITE else
 			"00000000";
 	
+	-- save and restore
+	jCPU<=JOB_NOP when HOLD='1' else CPUJOB;
+	jSUB<=JOB_NOP when HOLD='1' else SUBJOB;
+	jVID<=JOB_NOP when HOLD='1' else VIDJOB;
+	jFDE<=JOB_NOP when HOLD='1' else FDEJOB;
+	jFEC<=JOB_NOP when HOLD='1' else FECJOB;
+	jSND<=JOB_NOP when HOLD='1' else SNDJOB;
+	-- HOLD set on this edge holds from the next one, where clkcount must be 1 to 5 (window 1 idle,
+	-- chosen in slot 18) or 8 to 10 (refresh chosen again in slot 6) with STATE at ST_REFRSH and
+	-- VREAD2W1 at 0: STATE changes only in slots 18, 6 and 11 and VREAD2W1 only in slots 12 and 13
+	-- (and STATE is not ST_REFRSH before the init is over). The second place is where a main CPU at
+	-- the start of an instruction can be (its read comes after, and takes window 1 of slot 18)
+	CLKCNT<=conv_std_logic_vector(clkcount,5);
+	SS_OK<='1' when (clkcount<=4 or (clkcount>=7 and clkcount<=9)) and STATE=ST_REFRSH and VREAD2W1='0' else '0';
+	--quiet: no access is running, waiting or starting on this edge, and the latches of the addresses
+	--and write data are loaded again before they are read. FDE, FEC and SND are busy from the request to
+	--the end of the access; their WAITb is not looked at, as a reset during an access can leave it at '1'
+	SS_QUIET<='1' when CPUJOB=JOB_NOP and SUBJOB=JOB_NOP and VIDJOB=JOB_NOP and FDEJOB=JOB_NOP and FECJOB=JOB_NOP and SNDJOB=JOB_NOP and
+		CPUWAITb='0' and SUBWAITb='0' and VIDWAITb='0' and
+		FDEBSY='0' and FECBSY='0' and SNDBSY='0' and CPURD='0' and CPUWR='0' and lCPURD(0)='0' and lCPUWR(0)='0' and
+		SUBRD='0' and SUBWR='0' and lSUBRD(0)='0' and lSUBWR(0)='0' and VIDRD='0' and FDEREQ=FDEACKb and FECREQ=FECACKb and SNDREQ=SNDACKb else '0';
+	process(memclk)begin
+		if(memclk' event and memclk='1')then
+			SS_MACK<='0';
+			if(clkcount=6 and (STATE=ST_SSREAD or STATE=ST_SSWRITE))then
+				SS_MACK<='1';
+				if(STATE=ST_SSREAD)then
+					SS_MRDAT<=PMEMDAT;
+				end if;
+			end if;
+		end if;
+	end process;
+	REG<=SNDADRb & FECADRb & FDEADRb & VIDADRb & SUBADRb & CPUADRb &
+		(not CPURSTnb) & SUBCSFT & CLKSFT &
+		VIDDAT2b & VIDDAT1b & VIDDAT0b & SUBRSEL & SUBRDAT1 & SUBRDAT0 & FECRDATb & FDERDATb & SNDRDATb & MRAMDATb & CPURDATb & ALURD2b & ALURD1b & ALURD0b &
+		FECWDATb & FDEWDATb & SNDWDATb & SUBWDATb & CPUWDATb & conv_std_logic_vector(REFCNT,8) &
+		lVIDRD & lSUBRD & lSUBWR & lCPURD & lCPUWR &
+		conv_std_logic_vector(SNDJOB,2) & conv_std_logic_vector(FECJOB,2) & conv_std_logic_vector(FDEJOB,2) &
+		conv_std_logic_vector(VIDJOB,1) & conv_std_logic_vector(SUBJOB,2) & conv_std_logic_vector(CPUJOB,2) &
+		SNDBSY & FECBSY & FDEBSY & SNDACKb & FECACKb & FDEACKb & CPURDV2b &
+		SNDWAITb & FECWAITb & FDEWAITb & SUBWAITb & VIDWAITb & CPUWAITb;
+
 	CPUWAIT<=CPUWAITb;
 	VIDWAIT<=VIDWAITb;
 	SUBWAIT<=SUBWAITb;
@@ -331,7 +435,7 @@ begin
 				SUBADRb<=SUBADR;
 			end if;
 			--Take a request once. ACK follows one cycle after the job ends,
-			--so FDERDAT/FECRDAT/SNDRDAT are registered before it.
+			--so FDERDATb/FECRDATb/SNDRDATb are registered before it.
 			if(FDEREQ/=FDEACKb and FDEBSY='0')then
 				FDEADRb<=FDEADR;
 				FDEWDATb<=FDEWDAT;
@@ -458,6 +562,18 @@ begin
 						MEMADR		<=SNDADRb(AWIDTH-3 downto CAWIDTH);
 						MEMDATOE		<='0';
 						SNDJOB<=JOB_NOP;
+					when ST_SSREAD | ST_SSWRITE =>
+						MEMCKE		<='1';
+						MEMCS_N		<='0';
+						MEMRAS_N	<='0';
+						MEMCAS_N	<='1';
+						MEMWE_N		<='1';
+						MEMUDQ		<='1';
+						MEMLDQ		<='1';
+						MEMBA1		<=ss_madrb(AWIDTH-1);
+						MEMBA0		<=ss_madrb(AWIDTH-2);
+						MEMADR		<=ss_madrb(AWIDTH-3 downto CAWIDTH);
+						MEMDATOE	<='0';
 					when ST_INITMRS =>
 						MEMCKE		<='1';	--Mode register set
 						MEMCS_N		<='0';
@@ -585,6 +701,31 @@ begin
 						MEMADR		<="000" & FDEADRb(9 downto 0);
 						MEMDAT		<=FDEWDATb;
 						MEMDATOE		<='1';
+					when ST_SSREAD =>
+						MEMCKE		<='1';
+						MEMCS_N		<='0';
+						MEMRAS_N	<='1';
+						MEMCAS_N	<='0';
+						MEMWE_N		<='1';
+						MEMUDQ		<='0';
+						MEMLDQ		<='0';
+						MEMBA1		<=ss_madrb(AWIDTH-1);
+						MEMBA0		<=ss_madrb(AWIDTH-2);
+						MEMADR		<="000" & ss_madrb(9 downto 0);
+						MEMDATOE	<='0';
+					when ST_SSWRITE =>
+						MEMCKE		<='1';
+						MEMCS_N		<='0';
+						MEMRAS_N	<='1';
+						MEMCAS_N	<='0';
+						MEMWE_N		<='0';
+						MEMUDQ		<='0';
+						MEMLDQ		<='0';
+						MEMBA1		<=ss_madrb(AWIDTH-1);
+						MEMBA0		<=ss_madrb(AWIDTH-2);
+						MEMADR		<="000" & ss_madrb(9 downto 0);
+						MEMDAT		<=ss_mwdatb;
+						MEMDATOE	<='1';
 					when ST_FECREAD =>
 						MEMCKE		<='1';	--Read
 						MEMCS_N		<='0';
@@ -651,7 +792,7 @@ begin
 					end case;
 				when 3 =>
 					case STATE is
-					when ST_WRITE | ST_SUBWRITE |ST_FDEWRITE | ST_FECWRITE | ST_SNDWRITE =>	--write abort and all bank precharge
+					when ST_WRITE | ST_SUBWRITE |ST_FDEWRITE | ST_FECWRITE | ST_SNDWRITE | ST_SSWRITE =>	--write abort and all bank precharge
 						MEMCKE		<='1';	--Precharge all
 						MEMCS_N		<='0';
 						MEMRAS_N		<='0';
@@ -730,7 +871,7 @@ begin
 						MEMADR(10 downto 0)	<=(others=>'0');
 						MEMADR(12 downto 11)	<="11";
 						MEMDATOE		<='0';
-					when ST_READ | ST_SUBREAD |ST_FDEREAD | ST_FECREAD | ST_SNDREAD =>
+					when ST_READ | ST_SUBREAD |ST_FDEREAD | ST_FECREAD | ST_SNDREAD | ST_SSREAD =>
 						MEMCKE		<='1';	--precharge all banks
 						MEMCS_N		<='0';
 						MEMRAS_N		<='0';
@@ -786,7 +927,7 @@ begin
 						MEMDAT		<=ALUWD1 & ALUWD0;
 						MEMDATOE	<='1';
 					-- When REFCNT has run out, window 2 refreshes: a main CPU read waits a round.
-					elsif(STATE=ST_REFRSH and SUBJOB=JOB_NOP and CPUJOB=JOB_RD and REFCNT/=0 and (CPUADRb(AWIDTH-1 downto 15)/=ADDR_GVRAM(AWIDTH-1 downto 15) or CPURDV2b='1'))then
+					elsif(STATE=ST_REFRSH and jSUB=JOB_NOP and jCPU=JOB_RD and REFCNT/=0 and (CPUADRb(AWIDTH-1 downto 15)/=ADDR_GVRAM(AWIDTH-1 downto 15) or CPURDV2b='1'))then
 						-- Window 1 was idle: serve a main CPU read that arrived after the slot 18 arbitration.
 						if(CPUADRb(AWIDTH-1 downto 15)=ADDR_GVRAM(AWIDTH-1 downto 15))then
 							STATE<=ST_VREAD2;
@@ -808,7 +949,7 @@ begin
 					-- A waiting sub CPU access takes window 2 even when window 1 was idle,
 					-- except when REFCNT has run out.
 					-- Window 1 is idle more often now that main CPU reads can use window 2.
-					elsif((STATE=ST_REFRSH and (SUBJOB=JOB_NOP or REFCNT=0)) or (STATE=ST_FDEWRITE and REFCNT=0) or STATE=ST_INITREF or STATE=ST_INITPALL or STATE=ST_SUBREAD or STATE=ST_SUBWRITE)then	-- refresh
+					elsif((STATE=ST_REFRSH and (jSUB=JOB_NOP or REFCNT=0)) or (STATE=ST_FDEWRITE and REFCNT=0) or STATE=ST_INITREF or STATE=ST_INITPALL or STATE=ST_SUBREAD or STATE=ST_SUBWRITE)then	-- refresh
 --					if(((STATE=ST_VREAD or STATE=ST_READ or STATE=ST_WRITE)) or STATE=ST_REFRSH or STATE=ST_INITREF or STATE=ST_INITPALL)then	-- refresh
 						MEMCKE		<='1';	--Auto refresh
 						MEMCS_N		<='0';
@@ -826,7 +967,7 @@ begin
 							STATE<=ST_REFRSH;
 							REFCNT<=REFINT-1;
 						end if;
-					elsif(SUBJOB=JOB_WR)then 
+					elsif(jSUB=JOB_WR)then 
 						STATE<=ST_SUBWRITE;
 						MEMCKE		<='1';	--Bank active
 						MEMCS_N		<='0';
@@ -840,7 +981,7 @@ begin
 						MEMADR		<=SUBADRb(AWIDTH-3 downto CAWIDTH);
 						MEMDATOE		<='0';
 						SUBJOB		<=JOB_NOP;
-					elsif(SUBJOB=JOB_RD)then
+					elsif(jSUB=JOB_RD)then
 						STATE<=ST_SUBREAD;
 						MEMCKE		<='1';	--Bank active
 						MEMCS_N		<='0';
@@ -854,7 +995,7 @@ begin
 						MEMADR		<=SUBADRb(AWIDTH-3 downto CAWIDTH);
 						MEMDATOE		<='0';
 						SUBJOB		<=JOB_NOP;
-					elsif((STATE=ST_FDEREAD or STATE=ST_FDEWRITE or STATE=ST_FECREAD or STATE=ST_FECWRITE or STATE=ST_SNDREAD or STATE=ST_SNDWRITE) and CPUJOB=JOB_RD and REFCNT/=0 and (CPUADRb(AWIDTH-1 downto 15)/=ADDR_GVRAM(AWIDTH-1 downto 15) or CPURDV2b='1'))then
+					elsif((STATE=ST_FDEREAD or STATE=ST_FDEWRITE or STATE=ST_FECREAD or STATE=ST_FECWRITE or STATE=ST_SNDREAD or STATE=ST_SNDWRITE) and jCPU=JOB_RD and REFCNT/=0 and (CPUADRb(AWIDTH-1 downto 15)/=ADDR_GVRAM(AWIDTH-1 downto 15) or CPURDV2b='1'))then
 						-- Window 1 went to FDC/FDC-EC/sound: serve the waiting main CPU read here.
 						if(CPUADRb(AWIDTH-1 downto 15)=ADDR_GVRAM(AWIDTH-1 downto 15))then
 							STATE<=ST_VREAD2;
@@ -873,7 +1014,7 @@ begin
 						MEMADR		<=CPUADRb(AWIDTH-3 downto CAWIDTH);
 						MEMDATOE		<='0';
 						CPUJOB		<=JOB_NOP;
-					elsif(STATE=ST_WRITE or STATE=ST_READ or STATE=ST_FDEREAD or STATE=ST_FDEWRITE or STATE=ST_FECREAD or STATE=ST_FECWRITE or STATE=ST_SNDREAD or STATE=ST_SNDWRITE)then
+					elsif(STATE=ST_WRITE or STATE=ST_READ or STATE=ST_FDEREAD or STATE=ST_FDEWRITE or STATE=ST_FECREAD or STATE=ST_FECWRITE or STATE=ST_SNDREAD or STATE=ST_SNDWRITE or STATE=ST_SSREAD or STATE=ST_SSWRITE)then
 						STATE<=ST_REFRSH;
 						REFCNT<=REFINT-1;
 						MEMCKE		<='1';	--Auto refresh
@@ -1099,7 +1240,7 @@ begin
 					-- SUBWAITb is not released here: SUBRDAT1 is captured in slot 12,
 					-- so releasing it in this slot would signal the sub CPU a tick early.
 					if(STATE/=ST_INITREF and STATE/=ST_INITMRS and STATE/=ST_INITPALL)then
-						if(VIDJOB=JOB_RD)then
+						if(jVID=JOB_RD)then
 							STATE<=ST_VIDREAD;
 							VIDJOB<=JOB_NOP;
 						else
@@ -1288,9 +1429,17 @@ begin
 							STATE<=ST_INITMRS;
 						end if;
 					else
-						if(REFCNT=0)then
+						if(HOLD='1' and SS_MREQ='1')then
+							if(SS_MWR='1')then
+								STATE<=ST_SSWRITE;
+							else
+								STATE<=ST_SSREAD;
+							end if;
+							ss_madrb<=SS_MADR;
+							ss_mwdatb<=SS_MWDAT;
+						elsif(REFCNT=0)then
 							-- A write waits a round at most (below): it takes window 1, and window 2 refreshes.
-							if(FDEJOB=JOB_WR)then
+							if(jFDE=JOB_WR)then
 								STATE<=ST_FDEWRITE;
 								FDEWDEF<='0';
 							else
@@ -1304,48 +1453,48 @@ begin
 							-- A write passes over one round when a main CPU access waits, never more
 							-- (that round goes by the order below): the FD emulator loses a byte that
 							-- comes before the last one is written.
-							if(FDEJOB=JOB_WR and CPUJOB/=JOB_NOP)then
+							if(jFDE=JOB_WR and jCPU/=JOB_NOP)then
 								FDEWDEF<='1';
 							end if;
-							if(FDEJOB=JOB_RD and CPUJOB=JOB_NOP)then
+							if(jFDE=JOB_RD and jCPU=JOB_NOP)then
 								STATE<=ST_FDEREAD;
-							elsif(FDEJOB=JOB_WR and (CPUJOB=JOB_NOP or FDEWDEF='1'))then
+							elsif(jFDE=JOB_WR and (jCPU=JOB_NOP or FDEWDEF='1'))then
 								STATE<=ST_FDEWRITE;
 								FDEWDEF<='0';
 							-- A waiting main CPU access goes before the FDC-EC: an image sync to SD
 							-- reads and writes the image through it back to back, which would
 							-- slow the CPU by about 3.5%.
-							elsif(FECJOB=JOB_RD and CPUJOB=JOB_NOP)then
+							elsif(jFEC=JOB_RD and jCPU=JOB_NOP)then
 								STATE<=ST_FECREAD;
-							elsif(FECJOB=JOB_WR and CPUJOB=JOB_NOP)then
+							elsif(jFEC=JOB_WR and jCPU=JOB_NOP)then
 								STATE<=ST_FECWRITE;
-							elsif(SNDJOB=JOB_RD)then
+							elsif(jSND=JOB_RD)then
 								STATE<=ST_SNDREAD;
-							elsif(SNDJOB=JOB_WR)then
+							elsif(jSND=JOB_WR)then
 								STATE<=ST_SNDWRITE;
 							elsif(CPUADRb(AWIDTH-1 downto 15)=ADDR_GVRAM(AWIDTH-1 downto 15))then
-								if(CPUJOB=JOB_RD)then
+								if(jCPU=JOB_RD)then
 									STATE<=ST_VREAD;
-								elsif(CPUJOB=JOB_WR)then
+								elsif(jCPU=JOB_WR)then
 									STATE<=ST_VWRITE;
 								else
-									if(SUBJOB=JOB_RD)then
+									if(jSUB=JOB_RD)then
 										STATE<=ST_SUBREAD;
-									elsif(SUBJOB=JOB_WR)then
+									elsif(jSUB=JOB_WR)then
 										STATE<=ST_SUBWRITE;
 									else
 										STATE<=ST_REFRSH;
 									end if;
 								end if;
 							else
-								if(CPUJOB=JOB_RD)then
+								if(jCPU=JOB_RD)then
 									STATE<=ST_READ;
-								elsif(CPUJOB=JOB_WR)then
+								elsif(jCPU=JOB_WR)then
 									STATE<=ST_WRITE;
 								else
-									if(SUBJOB=JOB_RD)then
+									if(jSUB=JOB_RD)then
 										STATE<=ST_SUBREAD;
-									elsif(SUBJOB=JOB_WR)then
+									elsif(jSUB=JOB_WR)then
 										STATE<=ST_SUBWRITE;
 									else
 										STATE<=ST_REFRSH;
@@ -1383,6 +1532,36 @@ begin
 			lSUBRD<=lSUBRD(2 downto 0) & SUBRD;
 			lVIDRD<=lVIDRD(0) & VIDRD;
 			lSTATE<=STATE;
+			-- save and restore: after everything above, so this wins (the engine goes on)
+			if(DIRSet='1')then
+				CPUWAITb<=DIR(0); VIDWAITb<=DIR(1); SUBWAITb<=DIR(2); FDEWAITb<=DIR(3); FECWAITb<=DIR(4); SNDWAITb<=DIR(5);
+				CPURDV2b<=DIR(6);
+				FDEACKb<=DIR(7); FECACKb<=DIR(8); SNDACKb<=DIR(9);
+				FDEBSY<=DIR(10); FECBSY<=DIR(11); SNDBSY<=DIR(12);
+				-- not in the words: a save waits for SS_QUIET (FDEJOB at none), and FDEWDEF is 1 only with an FD emulator write waiting
+				-- (while frozen only this load and the reset move it: the rest sets and clears it on jFDE=JOB_WR, and jFDE is JOB_NOP while HOLD)
+				FDEWDEF<='0';
+				CPUJOB<=tojob(DIR(14 downto 13)); SUBJOB<=tojob(DIR(16 downto 15)); VIDJOB<=conv_integer(DIR(17 downto 17));
+				FDEJOB<=tojob(DIR(19 downto 18)); FECJOB<=tojob(DIR(21 downto 20)); SNDJOB<=tojob(DIR(23 downto 22));
+				lCPUWR<=DIR(27 downto 24); lCPURD<=DIR(31 downto 28); lSUBWR<=DIR(35 downto 32); lSUBRD<=DIR(39 downto 36);
+				lVIDRD<=DIR(41 downto 40);
+				if(conv_integer(DIR(49 downto 42))>REFINT-1)then REFCNT<=REFINT-1; else REFCNT<=conv_integer(DIR(49 downto 42)); end if;
+				CPUWDATb<=DIR(57 downto 50); SUBWDATb<=DIR(65 downto 58); SNDWDATb<=DIR(73 downto 66);
+				FDEWDATb<=DIR(89 downto 74); FECWDATb<=DIR(105 downto 90);
+				CPUADRb<=DIR(266+AWIDTH-1 downto 266); SUBADRb<=DIR(266+2*AWIDTH-1 downto 266+AWIDTH);
+				VIDADRb<=DIR(266+3*AWIDTH-1 downto 266+2*AWIDTH); FDEADRb<=DIR(266+4*AWIDTH-1 downto 266+3*AWIDTH);
+				FECADRb<=DIR(266+5*AWIDTH-1 downto 266+4*AWIDTH); SNDADRb<=DIR(266+6*AWIDTH-1 downto 266+5*AWIDTH);
+			elsif(HOLD='1')then
+				CPUWAITb<=CPUWAITb; VIDWAITb<=VIDWAITb; SUBWAITb<=SUBWAITb; FDEWAITb<=FDEWAITb; FECWAITb<=FECWAITb; SNDWAITb<=SNDWAITb;
+				CPURDV2b<=CPURDV2b;
+				FDEACKb<=FDEACKb; FECACKb<=FECACKb; SNDACKb<=SNDACKb;
+				FDEBSY<=FDEBSY; FECBSY<=FECBSY; SNDBSY<=SNDBSY;
+				CPUJOB<=CPUJOB; SUBJOB<=SUBJOB; VIDJOB<=VIDJOB; FDEJOB<=FDEJOB; FECJOB<=FECJOB; SNDJOB<=SNDJOB;
+				lCPUWR<=lCPUWR; lCPURD<=lCPURD; lSUBWR<=lSUBWR; lSUBRD<=lSUBRD; lVIDRD<=lVIDRD;
+				REFCNT<=REFCNT;
+				CPUWDATb<=CPUWDATb; SUBWDATb<=SUBWDATb; SNDWDATb<=SNDWDATb; FDEWDATb<=FDEWDATb; FECWDATb<=FECWDATb;
+				CPUADRb<=CPUADRb; SUBADRb<=SUBADRb; VIDADRb<=VIDADRb; FDEADRb<=FDEADRb; FECADRb<=FECADRb; SNDADRb<=SNDADRb;
+			end if;
 		end if;
 	end process;
 
@@ -1390,66 +1569,66 @@ begin
 	
 	process(memclk,rstn)begin
 		if(rstn='0')then
-			ALURD0		<=(others=>'0');
-			ALURD1		<=(others=>'0');
-			ALURD2		<=(others=>'0');
-			CPURDAT		<=(others=>'0');
-			MRAMDAT		<=(others=>'0');
+			ALURD0b		<=(others=>'0');
+			ALURD1b		<=(others=>'0');
+			ALURD2b		<=(others=>'0');
+			CPURDATb		<=(others=>'0');
+			MRAMDATb		<=(others=>'0');
 			SUBRDAT0	<=(others=>'0');
 			SUBRDAT1	<=(others=>'0');
 			SUBRSEL		<='0';
-			VIDDAT0		<=(others=>'0');
-			VIDDAT1		<=(others=>'0');
-			VIDDAT2		<=(others=>'0');
-			FDERDAT		<=(others=>'0');
-			FECRDAT		<=(others=>'0');
+			VIDDAT0b		<=(others=>'0');
+			VIDDAT1b		<=(others=>'0');
+			VIDDAT2b		<=(others=>'0');
+			FDERDATb		<=(others=>'0');
+			FECRDATb		<=(others=>'0');
 		elsif(memclk' event and memclk='1')then
 			case clkcount is
 			when 0 =>
 				if(lSTATE=ST_VIDREAD)then
-					VIDDAT2<=PMEMDAT(7 downto 0);
+					VIDDAT2b<=PMEMDAT(7 downto 0);
 				end if;
 			when 6 =>
 				case STATE is
 				when ST_VWRITE | ST_VREAD =>
-					ALURD0<=PMEMDAT(7 downto 0);
-					ALURD1<=PMEMDAT(15 downto 8);
+					ALURD0b<=PMEMDAT(7 downto 0);
+					ALURD1b<=PMEMDAT(15 downto 8);
 					if(STATE=ST_VREAD)then
 						if(VRAMRSEL=0)then
-							CPURDAT<=PMEMDAT(7 downto 0);
+							CPURDATb<=PMEMDAT(7 downto 0);
 						elsif(VRAMRSEL=1)then
-							CPURDAT<=PMEMDAT(15 downto 8);
+							CPURDATb<=PMEMDAT(15 downto 8);
 						end if;
 					end if;
 				when ST_READ =>
-					CPURDAT<=PMEMDAT(7 downto 0);
-					MRAMDAT<=PMEMDAT(7 downto 0);
+					CPURDATb<=PMEMDAT(7 downto 0);
+					MRAMDATb<=PMEMDAT(7 downto 0);
 				when ST_SUBREAD =>
 					SUBRDAT0<=PMEMDAT(7 downto 0);
 					SUBRSEL<='0';
 				when ST_FDEREAD =>
-					FDERDAT<=PMEMDAT;
+					FDERDATb<=PMEMDAT;
 				when ST_FECREAD =>
-					FECRDAT<=PMEMDAT;
+					FECRDATb<=PMEMDAT;
 				when ST_SNDREAD =>
 					if(SNDH_Ln='0')then
-						SNDRDAT<=PMEMDAT(7 downto 0);
+						SNDRDATb<=PMEMDAT(7 downto 0);
 					else
-						SNDRDAT<=PMEMDAT(15 downto 8);
+						SNDRDATb<=PMEMDAT(15 downto 8);
 					end if;
 				when others =>
 				end case;
 			when 7 =>
 				if(STATE=ST_VWRITE or lSTATE=ST_VREAD)then
-					ALURD2<=PMEMDAT(7 downto 0);
+					ALURD2b<=PMEMDAT(7 downto 0);
 				end if;
 				if(lSTATE=ST_VREAD)then
 					if(VRAMRSEL=2)then
-						CPURDAT<=PMEMDAT(7 downto 0);
+						CPURDATb<=PMEMDAT(7 downto 0);
 					elsif(VRAMRSEL=3)then
-						CPURDAT<=PMEMDAT(15 downto 8);
+						CPURDATb<=PMEMDAT(15 downto 8);
 					end if;
-					MRAMDAT<=PMEMDAT(15 downto 8);
+					MRAMDATb<=PMEMDAT(15 downto 8);
 				end if;
 			when 12 =>
 				-- lSTATE: window 3 arbitration in slot 11 has already reassigned STATE.
@@ -1458,35 +1637,49 @@ begin
 					SUBRSEL<='1';
 				end if;
 				if(lSTATE=ST_READ2)then
-					CPURDAT<=PMEMDAT(7 downto 0);
-					MRAMDAT<=PMEMDAT(7 downto 0);
+					CPURDATb<=PMEMDAT(7 downto 0);
+					MRAMDATb<=PMEMDAT(7 downto 0);
 				end if;
 				if(lSTATE=ST_VREAD2)then
-					ALURD0<=PMEMDAT(7 downto 0);
-					ALURD1<=PMEMDAT(15 downto 8);
+					ALURD0b<=PMEMDAT(7 downto 0);
+					ALURD1b<=PMEMDAT(15 downto 8);
 					if(VRAMRSEL=0)then
-						CPURDAT<=PMEMDAT(7 downto 0);
+						CPURDATb<=PMEMDAT(7 downto 0);
 					elsif(VRAMRSEL=1)then
-						CPURDAT<=PMEMDAT(15 downto 8);
+						CPURDATb<=PMEMDAT(15 downto 8);
 					end if;
 				end if;
 			when 13 =>
 				if(VREAD2W1='1')then
-					ALURD2<=PMEMDAT(7 downto 0);
+					ALURD2b<=PMEMDAT(7 downto 0);
 					if(VRAMRSEL=2)then
-						CPURDAT<=PMEMDAT(7 downto 0);
+						CPURDATb<=PMEMDAT(7 downto 0);
 					elsif(VRAMRSEL=3)then
-						CPURDAT<=PMEMDAT(15 downto 8);
+						CPURDATb<=PMEMDAT(15 downto 8);
 					end if;
-					MRAMDAT<=PMEMDAT(15 downto 8);
+					MRAMDATb<=PMEMDAT(15 downto 8);
 				end if;
 			when 18 =>
 				if(STATE=ST_VIDREAD)then
-					VIDDAT0<=PMEMDAT(7 downto 0);
-					VIDDAT1<=PMEMDAT(15 downto 8);
+					VIDDAT0b<=PMEMDAT(7 downto 0);
+					VIDDAT1b<=PMEMDAT(15 downto 8);
 				end if;
 			when others =>
 			end case;
+			-- save and restore: after the case, so this wins
+			if(DIRSet='1')then
+				ALURD0b<=DIR(113 downto 106); ALURD1b<=DIR(121 downto 114); ALURD2b<=DIR(129 downto 122);
+				CPURDATb<=DIR(137 downto 130); MRAMDATb<=DIR(145 downto 138); SNDRDATb<=DIR(153 downto 146);
+				FDERDATb<=DIR(169 downto 154); FECRDATb<=DIR(185 downto 170);
+				SUBRDAT0<=DIR(193 downto 186); SUBRDAT1<=DIR(201 downto 194); SUBRSEL<=DIR(202);
+				VIDDAT0b<=DIR(210 downto 203); VIDDAT1b<=DIR(218 downto 211); VIDDAT2b<=DIR(226 downto 219);
+			elsif(HOLD='1')then
+				ALURD0b<=ALURD0b; ALURD1b<=ALURD1b; ALURD2b<=ALURD2b;
+				CPURDATb<=CPURDATb; MRAMDATb<=MRAMDATb; SNDRDATb<=SNDRDATb;
+				FDERDATb<=FDERDATb; FECRDATb<=FECRDATb;
+				SUBRDAT0<=SUBRDAT0; SUBRDAT1<=SUBRDAT1; SUBRSEL<=SUBRSEL;
+				VIDDAT0b<=VIDDAT0b; VIDDAT1b<=VIDDAT1b; VIDDAT2b<=VIDDAT2b;
+			end if;
 		end if;
 	end process;
 
@@ -1513,15 +1706,21 @@ begin
 	process(memclk)begin
 		if(memclk' event and memclk='1')then
 		if(rstn='0')then
-			CPURSTn<='0';
+			CPURSTnb<='0';
 			-- CLKMb<='0';
 			CLKSFT<=(others=>'0');
 			SUBCSFT<=(others=>'0');
+		elsif(DIRSet='1')then
+			CLKSFT<=DIR(245 downto 227);
+			SUBCSFT<=DIR(264 downto 246);
+			CPURSTnb<=not DIR(265);
+		elsif(HOLD='1')then
+			null;
 		else
 			if(STATE=ST_INITREF or STATE=ST_INITMRS or STATE=ST_INITPALL)then
-				CPURSTn<='0';
+				CPURSTnb<='0';
 			else
-				CPURSTn<='1';
+				CPURSTnb<='1';
 				if(clkcount=18)then
 					-- CLKMb<=CLOCKM;
 					-- 19-tick round: one rising edge = 75/19 = 3.947 MHz, two = 7.895 MHz
@@ -1554,7 +1753,7 @@ begin
 	-- init, reloaded at clkcount=18, rotated otherwise). In reset STATE is
 	-- ST_INITPALL, so the enables below stay '0' without rstn here; leaving it
 	-- out keeps srstn, which is released on the falling edge, off their path.
-	nextsubc<=	SUBCSFT						when (STATE=ST_INITREF or STATE=ST_INITMRS or STATE=ST_INITPALL) else
+	nextsubc<=	SUBCSFT						when (STATE=ST_INITREF or STATE=ST_INITMRS or STATE=ST_INITPALL or HOLD='1') else
 				"1111000000000011111"		when clkcount=18 else
 				SUBCSFT(17 downto 0) & SUBCSFT(18);
 	SUBCE_R<='1' when SUBCSFT(18)='0' and nextsubc(18)='1' else '0';
@@ -1563,7 +1762,7 @@ begin
 	-- Next value of CLKSFT, following the same process (held during SDRAM init,
 	-- reloaded by CLOCKM at clkcount=18, rotated otherwise; rstn left out as
 	-- above).
-	nextcpuc<=	CLKSFT						when (STATE=ST_INITREF or STATE=ST_INITMRS or STATE=ST_INITPALL) else
+	nextcpuc<=	CLKSFT						when (STATE=ST_INITREF or STATE=ST_INITMRS or STATE=ST_INITPALL or HOLD='1') else
 				"0000011111000011111"		when clkcount=18 and CLOCKM='1' else
 				"0000011111111100000"		when clkcount=18 else
 				CLKSFT(17 downto 0) & CLKSFT(18);

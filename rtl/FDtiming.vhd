@@ -33,7 +33,13 @@ port(
 	hmssft		:out std_logic;
 	
 	clk			:in std_logic;
-	rstn		:in std_logic
+	rstn		:in std_logic;
+
+	-- save and restore of the half-ms tick (hmss): REG is its sft & count
+	HOLD		:in std_logic	:='0';
+	REG			:out std_logic_vector(24 downto 0);
+	DIRSet		:in std_logic	:='0';
+	DIR			:in std_logic_vector(24 downto 0)	:=(others=>'0')
 );
 end FDtiming;
 
@@ -55,7 +61,11 @@ port(
 	sft		:out std_logic;
 	
 	clk		:in std_logic;
-	rstn	:in std_logic
+	rstn	:in std_logic;
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(24 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(24 downto 0)	:=(others=>'0')
 );
 end component;
 
@@ -123,7 +133,7 @@ begin
 	drv0hds<=	'1' when drv0sele='1' and drv0hd='1' and drv0hdi='0' else '0';
 	drv1hds<=	'1' when drv1sele='1' and drv1hd='1' and drv1hdi='0' else '0';
 	
-	hmss:sftgen generic map((sysclk/2)-1) port map((sysclk/2)-1,hmssft,clk,rstn);
+	hmss:sftgen generic map((sysclk/2)-1) port map((sysclk/2)-1,hmssft,clk,rstn,HOLD,REG,DIRSet,DIR);
 end rtl;
 
 	

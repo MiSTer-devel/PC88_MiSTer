@@ -1,13 +1,15 @@
 LIBRARY	IEEE;
 USE	IEEE.STD_LOGIC_1164.ALL;
 USE	IEEE.STD_LOGIC_UNSIGNED.ALL;
+USE	IEEE.NUMERIC_STD.ALL;
 
 entity diskemu_mister is
 generic(
 	fclkfreq		:integer	:=30000;
 	sclkfreq		:integer	:=10000;
 	fdwait	:integer	:=10;
-	sramuse	:boolean	:=true		-- false: no SRAM image (sram_ld and sram_st unused), no buffer
+	sramuse	:boolean	:=true;		-- false: no SRAM image (sram_ld and sram_st unused), no buffer
+	sasiuse	:boolean	:=true		-- false: no SASI (its bus inputs are tied off)
 );
 port(
 
@@ -76,6 +78,7 @@ port(
 	mist_mounted	:in std_logic_vector(3 downto 0);	--SRAM & HDD & FDD1 &FDD0
 	mist_readonly	:in std_logic_vector(3 downto 0);
 	mist_imgsize	:in std_logic_vector(63 downto 0);
+	mist_held		:in std_logic_vector(1 downto 0)	:="00";	-- a drive has a mount notice still to come ('1' up to the clock after the notice): no write-back of either starts
 
 	mist_lba		:out std_logic_vector(31 downto 0);
 	mist_rd		:out std_logic_vector(3 downto 0);
@@ -94,7 +97,31 @@ port(
 	fclk		:in std_logic;
 	sclk		:in std_logic;
 	rclk		:in std_logic;
-	rstn		:in std_logic
+	rstn		:in std_logic;
+
+	-- save and restore: while HOLD is '1' every register keeps its value; REG has them all
+	-- (the layout is in REG<= below), and DIRSet loads DIR back. Not so for the write protection of the
+	-- tracks at the heads (REG bits 2924 to 2933): it is looked up again all the time, also while HOLD is
+	-- '1', and follows a load within 6 clocks. FDemu has more of these. sasidev, sasi_cap and sramcont are
+	-- not in REG. A mount notice is not taken while HOLD is '1'
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(4127-1 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(4127-1 downto 0)	:=(others=>'0');
+	-- '1' while no image is being loaded or written back (and no SASI or SRAM transfer). The track table
+	-- and the scan's tables are then not needed: a transfer reads them again first. The buffers (sectbuf,
+	-- fecbuf) can still hold words to write, and ovlram goes with the images: a restore that leaves the
+	-- images alone must load the registers of the images and of these buffers (wrote_ss, cur_lba,
+	-- wrote_ss2, curfbhaddr and so on) with their own value from REG, not with the saved one
+	SSIDLE	:out std_logic;
+	SSWRIDLE	:out std_logic;	-- '1' while the emulated drives have nothing of a write left to put in an image
+	-- the drives, two bits each (drive 1, then 0): high density image and high density writes; a 2DD/2HD
+	-- image (bits 3 and 2); an image in the drive (bits 1 and 0; without one the other bits mean nothing)
+	SSDK	:out std_logic_vector(7 downto 0);
+	-- what tells the disk in each drive (drive 1 in the top half; 0 without one, SSDK says if there is one) from another: made of the
+	-- name in its image and the CRCs of the IDs and data of track 0, taken as they are loaded and written back
+	-- (a load leaves out the data of a sector longer than the track)
+	SSSIG	:out std_logic_vector(31 downto 0)
 );
 end diskemu_mister;
 
@@ -261,7 +288,7 @@ signal	diskmode1	:std_logic_vector(1 downto 0);
 signal	diskmode		:std_logic_vector(1 downto 0);
 signal	ddmode			:std_logic;
 signal	dstep0,dstep1	:std_logic;		-- 1: 2D image in the drive
--- signal	fde_wrmode	:std_logic_vector(7 downto 0);
+signal	fde_wrmode	:std_logic_vector(7 downto 0);	-- the media mode of each drive (bit 1: the density written)
 signal	fde_modeset	:std_logic_vector(1 downto 0);
 
 -- signal	fde_wrote	:std_logic_vector(3 downto 0);
@@ -335,6 +362,7 @@ signal	svfsize	:std_logic_vector(31 downto 0);	-- fsize0 or fsize1, for the driv
 signal	svmount	:std_logic;
 signal	relok	:std_logic;
 signal	relfit	:std_logic;
+signal	ssidle_c,ssidle_d	:std_logic;	-- idle now, and on the clock before (SSIDLE)
 signal	sectlen	:std_logic_vector(15 downto 0);
 --a long sector followed by sectors is laid out as on the real disk; the sectors behind it
 --are placed where their ID marks appear inside its data, and the track keeps the normal turn
@@ -361,19 +389,29 @@ signal	fhram	:ovfhram_t;
 --tracks with a long sector, per drive and track: not written back (the image keeps the long sector as it is)
 type ovlram_t is array(0 to 511) of std_logic;
 signal	ovlram	:ovlram_t:=(others=>'0');
+-- (a copy written with it, so that each of its two reads is a RAM with one read port)
+signal	ovlram_b	:ovlram_t:=(others=>'0');
+-- ovl_q is the RAM read ovl_qr, except after a clock with DIRSet or HOLD: then the value loaded or kept
+-- (ovl_ov), as the register it was (a read register a load or a hold overrides is not taken as a RAM output)
+signal	ovl_qr,ovl_of,ovl_ov	:std_logic:='0';
 signal	ovl_we	:std_logic;
 signal	ovl_wd	:std_logic;
 signal	ovl_q	:std_logic;
+signal	sram_ldreqg, sram_streqg	:std_logic;
 --the FDC's current track of each drive is such a track: writes to it are refused as write-protected.
 --The marks of both sides of both drives at their head positions are looked up in turn, so a change of
 --drive or side selects the right one at once (SENSE DRIVE STATUS takes ST3 one clock after it)
 signal	ddm	:std_logic_vector(1 downto 0);	-- 2DD/2HD image in the drive (one track per head step)
 signal	fdtrk1,fdtrk2	:std_logic_vector(9 downto 0);
+signal	sig0,sig1	:std_logic_vector(15 downto 0);	-- SSSIG of each drive (these four are not in REG: they go with the images)
+signal	sigw	:std_logic_vector(15 downto 0);	-- the one being made
+signal	sigup	:std_logic;	-- a write-back that writes track 0
 type headpos_t is array(0 to 1) of std_logic_vector(6 downto 0);
 signal	headpos	:headpos_t:=(others=>(others=>'1'));	-- head position of each drive, as last selected
 signal	wpsel,wpselq	:std_logic_vector(1 downto 0):="00";	-- drive & side looked up now / one clock ago
 signal	wpval	:std_logic;
 signal	wpq		:std_logic;
+signal	wp_ra	:std_logic_vector(8 downto 0);	-- the row of ovlram looked up for wpsel (one read port)
 signal	ovlwpb	:std_logic_vector(3 downto 0):=(others=>'0');	-- index drive & side
 signal	ovlwp	:std_logic_vector(1 downto 0);	-- of the side selected now, per drive
 signal	t_we,fp_we,fh_we	:std_logic;
@@ -451,8 +489,7 @@ signal	gap3sel	:integer range 0 to 127;
 signal	pscnt	:std_logic_vector(15 downto 0);
 signal	psaddr	:std_logic_vector(31 downto 0);
 --The image addresses are kept below 16MB (a disk of a D88 is a few MB): the upper 8 bits are cleared where one is set
---(disksize too, as it is also an address; not newlen, disksize0 and bound: they are compared with the 4MB limit
---and the room, as before)
+--(not the sizes newlen, disksize0 and bound: they are compared with the 4MB limit and the room, as before)
 function ia24(a :std_logic_vector(31 downto 0)) return std_logic_vector is
 begin
 	return x"00" & a(23 downto 0);
@@ -610,8 +647,12 @@ component CRCGENN
 		CRCZERO	:out std_logic;
 
 		clk		:in std_logic;
-		rstn	:in std_logic
-	);
+		rstn	:in std_logic;
+	SS_HOLD	:in std_logic	:='0';
+	SS_REG		:out std_logic_vector(((WIDTH-1)-(0)+1)+((DATWIDTH-1)-(0)+1)+33-1 downto 0);
+	SS_DIRSet	:in std_logic	:='0';
+	SS_DIR		:in std_logic_vector(((WIDTH-1)-(0)+1)+((DATWIDTH-1)-(0)+1)+33-1 downto 0)	:=(others=>'0')
+);
 end component;
 
 component sectram
@@ -681,7 +722,12 @@ port(
 	siden	:in std_logic;		--pin32
 
 	clk		:in std_logic;
-	rstn	:in std_logic
+	rstn	:in std_logic;
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(1068-1 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(1068-1 downto 0)	:=(others=>'0');
+	WRIDLE	:out std_logic
 );
 end component;
 
@@ -731,7 +777,11 @@ port(
 	done	:in std_logic;
 	
 	clk		:in std_logic;
-	rstn	:in std_logic
+	rstn	:in std_logic;
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(68-1 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(68-1 downto 0)	:=(others=>'0')
 );
 end component;
 
@@ -761,7 +811,37 @@ port(
 );
 end component;
 
+signal	fdloading_ss	:std_logic;	-- fdloading, read back by the save and restore
+signal	mist_rd_ss	:std_logic_vector(3 downto 0);	-- mist_rd, read back by the save and restore
+signal	mist_wr_ss	:std_logic_vector(3 downto 0);	-- mist_wr, read back by the save and restore
+signal	fec_ramrd_ss	:std_logic;	-- fec_ramrd, read back by the save and restore
+signal	fec_ramwr_ss	:std_logic;	-- fec_ramwr, read back by the save and restore
+signal	fec_ramaddrh_ss	:std_logic_vector(14 downto 0);	-- fec_ramaddrh, read back by the save and restore
+signal	lmount_ss	:std_logic_vector(3 downto 0);	-- a copy of the variable lmount, for the save
+signal	fdload_ss	:std_logic_vector(1 downto 0);	-- a copy of the variable fdload, for the save
+signal	fdstore_ss	:std_logic_vector(1 downto 0);	-- a copy of the variable fdstore, for the save
+signal	sstore_ss	:std_logic;	-- a copy of the variable sstore, for the save
+signal	sload_ss	:std_logic;	-- a copy of the variable sload, for the save
+signal	sasiwpend_ss	:std_logic;	-- a copy of the variable sasiwpend, for the save
+signal	sasirpend_ss	:std_logic;	-- a copy of the variable sasirpend, for the save
+signal	sasispend_ss	:std_logic;	-- a copy of the variable sasispend, for the save
+signal	wrote_ss	:std_logic;	-- a copy of the variable wrote, for the save
+signal	swait_ss	:integer range 0 to 3;	-- a copy of the variable swait, for the save
+signal	ambuf0_ss	:std_logic_vector(9 downto 0);	-- a copy of the variable ambuf0, for the save
+signal	ambuf1_ss	:std_logic_vector(9 downto 0);	-- a copy of the variable ambuf1, for the save
+signal	ambuf2_ss	:std_logic_vector(9 downto 0);	-- a copy of the variable ambuf2, for the save
+signal	ambuf3_ss	:std_logic_vector(9 downto 0);	-- a copy of the variable ambuf3, for the save
+signal	wrote_ss2	:std_logic;	-- a copy of the variable wrote, for the save
+signal	wrote_ss3	:std_logic;	-- a copy of the variable wrote, for the save
+signal	swait_ss2	:integer range 0 to 2;	-- a copy of the variable swait, for the save
 begin
+	fdloading<=fdloading_ss;
+	mist_rd<=mist_rd_ss;
+	mist_wr<=mist_wr_ss;
+	fec_ramrd<=fec_ramrd_ss;
+	fec_ramwr<=fec_ramwr_ss;
+	fec_ramaddrh<=fec_ramaddrh_ss;
+
 	svfsize<=fsize0 when emustate=es_fsave0 else fsize1;
 	relfit<='1' when disksize0<=x"00400000" and ((disksize+newlen+x"000001ff") and x"fffffe00")<=x"00400000" else '0';
 
@@ -778,7 +858,7 @@ begin
 		
 		clk		=>sclk,
 		rstn	=>rstn
-	);
+	,HOLD=>HOLD,REG=>REG(3001 downto 2934),DIRSet=>DIRSet,DIR=>DIR(3001 downto 2934));
 
 	storef0<=fec_fdsync(0) or fstore(0);
 	storef1<=fec_fdsync(1) or fstore(1);
@@ -797,6 +877,8 @@ begin
 	begin
 		if(rstn='0')then
 			lmount:=(others=>'0');
+			lmount_ss<=(others=>'0'); fdload_ss<=(others=>'0'); fdstore_ss<=(others=>'0');
+			sstore_ss<='0'; sload_ss<='0'; sasiwpend_ss<='0'; sasirpend_ss<='0'; sasispend_ss<='0';
 			emustate<=es_IDLE;
 			proc_begin<='0';
 			fdload:=(others=>'0');
@@ -804,7 +886,7 @@ begin
 			sstore:='0';
 			sload:='0';
 			fdc_indiskb<="00";
-			fdloading<='0';
+			fdloading_ss<='0';
 			sasiwpend:='0';
 			sasirpend:='0';
 			sasispend:='0';
@@ -934,11 +1016,11 @@ begin
 					proc_begin<='1';
 					fdload(1):='0';
 					fdstart:='1';
-				elsif(fdstore(0)='1' and fdc_indiskb(0)='1')then
+				elsif(fdstore(0)='1' and fdc_indiskb(0)='1' and mist_held="00")then
 					emustate<=es_fsave0;
 					proc_begin<='1';
 					fdstore(0):='0';
-				elsif(fdstore(1)='1' and fdc_indiskb(1)='1')then
+				elsif(fdstore(1)='1' and fdc_indiskb(1)='1' and mist_held="00")then
 					emustate<=es_fsave1;
 					proc_begin<='1';
 					fdstore(1):='0';
@@ -984,10 +1066,98 @@ begin
 				emustate<=es_IDLE;
 			end case;
 			if(fdload/="00" or fdstart='1' or emustate=es_fload0 or emustate=es_fload1)then
-				fdloading<='1';
+				fdloading_ss<='1';
 			else
-				fdloading<='0';
+				fdloading_ss<='0';
 			end if;
+					-- save and restore: last, so this wins
+			if(DIRSet='1')then
+				case to_integer(unsigned(DIR(2 downto 0))) is when 1 => emustate<=es_fload0; when 2 => emustate<=es_fload1; when 3 => emustate<=es_fsave0; when 4 => emustate<=es_fsave1; when 5 => if(sasiuse)then emustate<=es_sasi; else emustate<=es_IDLE; end if; when 6 => if(sramuse)then emustate<=es_sload; else emustate<=es_IDLE; end if; when 7 => if(sramuse)then emustate<=es_ssave; else emustate<=es_IDLE; end if; when others => emustate<=es_IDLE; end case;
+				proc_begin<=DIR(3);
+				fdc_indiskb<=DIR(5 downto 4);
+				fdloading_ss<=DIR(6);
+				-- SASI and the SRAM image: with sasiuse/sramuse false these are always 0 (their requests are tied off), so
+				-- they are restored as 0 and synthesis can remove them as in a build without the save
+				if(sasiuse)then
+					sasi_bufbusy<=DIR(7);
+					sasi_rdreq2<=DIR(8);
+					sasi_wrreq2<=DIR(9);
+					sasi_syreq2<=DIR(10);
+					sasiwpend:=DIR(90);
+					sasirpend:=DIR(91);
+					sasispend:=DIR(92);
+				else
+					sasi_bufbusy<='0';
+					sasi_rdreq2<='0';
+					sasi_wrreq2<='0';
+					sasi_syreq2<='0';
+					sasiwpend:='0';
+					sasirpend:='0';
+					sasispend:='0';
+				end if;
+				if(sramuse)then
+					sram_ldreq<=DIR(11);
+					sram_streq<=DIR(12);
+					sstore:=DIR(88);
+					sload:=DIR(89);
+				else
+					sram_ldreq<='0';
+					sram_streq<='0';
+					sstore:='0';
+					sload:='0';
+				end if;
+				sramen<=DIR(13);
+				sasien<=DIR(14);
+				svmount<=DIR(15);
+				fsize0<=DIR(47 downto 16);
+				fsize1<=DIR(79 downto 48);
+				lmount:=DIR(83 downto 80);
+				fdload:=DIR(85 downto 84);
+				fdstore:=DIR(87 downto 86);
+			elsif(HOLD='1')then
+				emustate<=emustate;
+				proc_begin<=proc_begin;
+				fdc_indiskb<=fdc_indiskb;
+				fdloading_ss<=fdloading_ss;
+				sasi_bufbusy<=sasi_bufbusy;
+				sasi_rdreq2<=sasi_rdreq2;
+				sasi_wrreq2<=sasi_wrreq2;
+				sasi_syreq2<=sasi_syreq2;
+				sram_ldreq<=sram_ldreq;
+				sram_streq<=sram_streq;
+				sramen<=sramen;
+				sasien<=sasien;
+				svmount<=svmount;
+				fsize0<=fsize0;
+				fsize1<=fsize1;
+				lmount:=lmount_ss;
+				fdload:=fdload_ss;
+				fdstore:=fdstore_ss;
+				if(sramuse)then
+					sstore:=sstore_ss;
+					sload:=sload_ss;
+				else
+					sstore:='0';
+					sload:='0';
+				end if;
+				if(sasiuse)then
+					sasiwpend:=sasiwpend_ss;
+					sasirpend:=sasirpend_ss;
+					sasispend:=sasispend_ss;
+				else
+					sasiwpend:='0';
+					sasirpend:='0';
+					sasispend:='0';
+				end if;
+			end if;
+			lmount_ss<=lmount;
+			fdload_ss<=fdload;
+			fdstore_ss<=fdstore;
+			sstore_ss<=sstore;
+			sload_ss<=sload;
+			sasiwpend_ss<=sasiwpend;
+			sasirpend_ss<=sasirpend;
+			sasispend_ss<=sasispend;
 		end if;
 	end process;
 	
@@ -1044,12 +1214,13 @@ begin
 		if(rstn='0')then
 			sbufstate<=ss_idle;
 			lba_fdd<=(others=>'0');
-			mist_rd(bit_fd1 downto bit_fd0)<=(others=>'0');
-			mist_wr(bit_fd1 downto bit_fd0)<=(others=>'0');
+			mist_rd_ss(bit_fd1 downto bit_fd0)<=(others=>'0');
+			mist_wr_ss(bit_fd1 downto bit_fd0)<=(others=>'0');
 			cur_lba<=(others=>'1');
 			cur_unit<='0';
 			sbufwr<='0';
 			wrote:='0';
+			wrote_ss<='0';
 		elsif(sclk' event and sclk='1')then
 			sbufwr<='0';
 			if(svmount='1')then
@@ -1062,9 +1233,9 @@ begin
 					if(img_addr(31 downto 9)/=cur_lba(22 downto 0) or img_unit/=cur_unit or fdstate=fs_loadtbl0 or fdstate=fs_loadtbl1)then
 						if(wrote='1')then
 							if(img_unit='0')then
-								mist_wr(bit_fd0)<='1';
+								mist_wr_ss(bit_fd0)<='1';
 							else
-								mist_wr(bit_fd1)<='1';
+								mist_wr_ss(bit_fd1)<='1';
 							end if;
 							sbufstate<=ss_rwrite;
 						else
@@ -1072,9 +1243,9 @@ begin
 							cur_unit<=img_unit;
 							lba_fdd<="000000000" & img_addr(31 downto 9);
 							if(img_unit='0')then
-								mist_rd(bit_fd0)<='1';
+								mist_rd_ss(bit_fd0)<='1';
 							else
-								mist_rd(bit_fd1)<='1';
+								mist_rd_ss(bit_fd1)<='1';
 							end if;
 							sbufstate<=ss_read;
 						end if;
@@ -1086,9 +1257,9 @@ begin
 					else
 						if(wrote='1')then
 							if(cur_unit='0')then
-								mist_wr(bit_fd0)<='1';
+								mist_wr_ss(bit_fd0)<='1';
 							else
-								mist_wr(bit_fd1)<='1';
+								mist_wr_ss(bit_fd1)<='1';
 							end if;
 							sbufstate<=ss_write;
 						else
@@ -1096,9 +1267,9 @@ begin
 							cur_unit<=img_unit;
 							lba_fdd<="000000000" & img_addr(31 downto 9);
 							if(img_unit='0')then
-								mist_rd(bit_fd0)<='1';
+								mist_rd_ss(bit_fd0)<='1';
 							else
-								mist_rd(bit_fd1)<='1';
+								mist_rd_ss(bit_fd1)<='1';
 							end if;
 							sbufstate<=ss_wread;
 						end if;
@@ -1106,16 +1277,16 @@ begin
 				elsif(img_sync='1')then
 					if(wrote='1')then
 						if(img_unit='0')then
-							mist_wr(bit_fd0)<='1';
+							mist_wr_ss(bit_fd0)<='1';
 						else
-							mist_wr(bit_fd1)<='1';
+							mist_wr_ss(bit_fd1)<='1';
 						end if;
 						sbufstate<=ss_sync;
 					end if;
 				end if;
 			when ss_rwrite =>
 				if(mist_ack(bit_fd1 downto bit_fd0)/="00" or svmount='1')then
-					mist_wr(bit_fd1 downto bit_fd0)<="00";
+					mist_wr_ss(bit_fd1 downto bit_fd0)<="00";
 					sbufstate<=ss_rwrite2;
 				end if;
 			when ss_rwrite2 =>
@@ -1125,15 +1296,15 @@ begin
 					cur_unit<=img_unit;
 					lba_fdd<="000000000" & img_addr(31 downto 9);
 					if(img_unit='0')then
-						mist_rd(bit_fd0)<='1';
+						mist_rd_ss(bit_fd0)<='1';
 					else
-						mist_rd(bit_fd1)<='1';
+						mist_rd_ss(bit_fd1)<='1';
 					end if;
 					sbufstate<=ss_read;
 				end if;
 			when ss_read =>
 				if(mist_ack(bit_fd1 downto bit_fd0)/="00")then
-					mist_rd(bit_fd1 downto bit_fd0)<="00";
+					mist_rd_ss(bit_fd1 downto bit_fd0)<="00";
 					sbufstate<=ss_read2;
 				end if;
 			when ss_read2 =>
@@ -1142,7 +1313,7 @@ begin
 				end if;
 			when ss_write =>
 				if(mist_ack(bit_fd1 downto bit_fd0)/="00" or svmount='1')then
-					mist_wr(bit_fd1 downto bit_fd0)<="00";
+					mist_wr_ss(bit_fd1 downto bit_fd0)<="00";
 					sbufstate<=ss_write2;
 				end if;
 			when ss_write2 =>
@@ -1151,16 +1322,16 @@ begin
 					cur_lba<="000000000" & img_addr(31 downto 9);
 					cur_unit<=img_unit;
 					if(img_unit='0')then
-						mist_rd(bit_fd0)<='1';
+						mist_rd_ss(bit_fd0)<='1';
 					else
-						mist_rd(bit_fd1)<='1';
+						mist_rd_ss(bit_fd1)<='1';
 					end if;
 					wrote:='0';
 					sbufstate<=ss_wread;
 				end if;
 			when ss_wread =>
 				if(mist_ack(bit_fd1 downto bit_fd0)/="00")then
-					mist_rd(bit_fd1 downto bit_fd0)<="00";
+					mist_rd_ss(bit_fd1 downto bit_fd0)<="00";
 					sbufstate<=ss_wread2;
 				end if;
 			when ss_wread2 =>
@@ -1171,7 +1342,7 @@ begin
 				end if;
 			when ss_sync =>
 				if(mist_ack(bit_fd1 downto bit_fd0)/="00" or svmount='1')then
-					mist_wr(bit_fd1 downto bit_fd0)<="00";
+					mist_wr_ss(bit_fd1 downto bit_fd0)<="00";
 					sbufstate<=ss_sync2;
 				end if;
 			when ss_sync2 =>
@@ -1182,6 +1353,27 @@ begin
 			when others =>
 				sbufstate<=ss_idle;
 			end case;
+					-- save and restore: last, so this wins
+			if(DIRSet='1')then
+				case to_integer(unsigned(DIR(96 downto 93))) is when 1 => sbufstate<=ss_rwrite; when 2 => sbufstate<=ss_rwrite2; when 3 => sbufstate<=ss_read; when 4 => sbufstate<=ss_read2; when 5 => sbufstate<=ss_wread; when 6 => sbufstate<=ss_wread2; when 7 => sbufstate<=ss_write; when 8 => sbufstate<=ss_write2; when 9 => sbufstate<=ss_sync; when 10 => sbufstate<=ss_sync2; when others => sbufstate<=ss_idle; end case;
+				lba_fdd<=DIR(128 downto 97);
+				mist_rd_ss(bit_fd1 downto bit_fd0)<=DIR(130 downto 129);
+				mist_wr_ss(bit_fd1 downto bit_fd0)<=DIR(134 downto 133);
+				cur_lba<=DIR(168 downto 137);
+				cur_unit<=DIR(169);
+				sbufwr<=DIR(170);
+				wrote:=DIR(171);
+			elsif(HOLD='1')then
+				sbufstate<=sbufstate;
+				lba_fdd<=lba_fdd;
+				mist_rd_ss(bit_fd1 downto bit_fd0)<=mist_rd_ss(bit_fd1 downto bit_fd0);
+				mist_wr_ss(bit_fd1 downto bit_fd0)<=mist_wr_ss(bit_fd1 downto bit_fd0);
+				cur_lba<=cur_lba;
+				cur_unit<=cur_unit;
+				sbufwr<=sbufwr;
+				wrote:=wrote_ss;
+			end if;
+			wrote_ss<=wrote;
 		end if;
 	end process;
 
@@ -1210,10 +1402,18 @@ begin
 	variable vpos,vcand	:std_logic_vector(15 downto 0);
 	variable vhow	:std_logic_vector(1 downto 0);
 	variable ambuf0,ambuf1,ambuf2,ambuf3	:std_logic_vector(9 downto 0);
+	variable sigd	:std_logic_vector(15 downto 0);
+	variable sigx	:std_logic_vector(7 downto 0);
+	variable sig_s	:boolean;	-- a word for SSSIG on this clock
 	begin
 		if(rstn='0')then
+			sig0<=(others=>'0');
+			sig1<=(others=>'0');
+			sigw<=(others=>'0');
+			sigup<='0';
 			fdstate<=fs_idle;
 			swait:=0;
+			swait_ss<=0;
 			ovl<='0';
 			ovlseen<='0';
 			ovlsmall<='0';
@@ -1267,10 +1467,12 @@ begin
 			ambuf1:=(others=>'0');
 			ambuf2:=(others=>'0');
 			ambuf3:=(others=>'0');
+			ambuf0_ss<=(others=>'0'); ambuf1_ss<=(others=>'0'); ambuf2_ss<=(others=>'0'); ambuf3_ss<=(others=>'0');
 			trackwrote<='0';
 			fde_modeset<="00";
 		elsif(sclk' event and sclk='1')then
 			ia_s:=false;
+			sig_s:=false;
 			-- (the codes start from a value each clock: kept from the last clock they would be registers)
 			ia_k:=ib_zero; ia_ok:=io_c; ia_oc:=(others=>'0');
 			tc_op:=tc_hold;
@@ -1720,6 +1922,7 @@ begin
 				when fs_crci1 =>
 					if(trackbusy='0' and img_busy='0')then
 						deleted<=img_rddat(4);
+						sig_s:=true;
 						tc_op:=tc_inc;
 						trackwrdat(15 downto 10)<=(others=>'0');
 						trackwrdat(9 downto 8)<=mfm & '0';
@@ -1960,6 +2163,7 @@ begin
 					end if;
 				when fs_crcd1 =>
 					if(trackbusy='0' and crcbusy='0')then
+						sig_s:=true;
 						tc_op:=tc_inc;
 						trackwrdat(15 downto 10)<=(others=>'0');
 						trackwrdat(9 downto 8)<=mfm & '0';
@@ -2537,6 +2741,7 @@ begin
 						--past the end of the buffer: kept at 8040, so that the positions do not wrap and nothing of it is written below 8000
 						vpos:=x"1F68";
 					end if;
+					vpos(15 downto 13):="000";	-- (the clamp leaves them 0; written out so that plast(15-13) and csp_wd(22) are seen constant)
 					csp_wa<=std_logic_vector(ieee.numeric_std.to_unsigned(mj mod 64,6));
 					csp_wd<=vpos(13 downto 0) & pfound & ppar & vhow;
 					csp_we<='1';
@@ -2885,6 +3090,7 @@ begin
 					end if;
 				when fs_chkicrcl =>
 					if(trackbusy='0' and img_busy='0')then
+						sig_s:=true;
 						if(trackrddat(7 downto 0)/=crcdat(7 downto 0))then
 							sectstatus<=x"a0";
 						end if;
@@ -3006,6 +3212,7 @@ begin
 					end if;
 				when fs_chkdatcrc =>
 					if(trackbusy='0' and img_busy='0')then
+						sig_s:=true;
 						if(trackrddat(7 downto 0)/=crcdat(7 downto 0))then
 							sectstatus<=x"b0";
 						end if;
@@ -3078,6 +3285,33 @@ begin
 				when tc_bpos => track_curaddr<=bpos;
 				when tc_last => track_curaddr<="01100001101010";
 			end case;
+			-- SSSIG: the 17 bytes of the name, then the CRC of the ID and of the data (with their marks) of each
+			-- sector of track 0. A write-back that writes track 0 makes it again from what it writes, so it is
+			-- the one the image gives when it is loaded again
+			if(fdstate=fs_loadtbl0)then
+				sigd:=x"00" & mist_buffdout;
+				sig_s:=mist_buffwr='1' and mist_buffaddr<17;
+			else
+				sigd:=crcdat(7 downto 0) & crcdat(15 downto 8);	-- (swapped, or the same change in two sectors could cancel)
+				sig_s:=sig_s and trackno=x"00";
+			end if;
+			if(fdstate=fs_idle)then
+				sigw<=(others=>'1');
+				sigup<='0';
+			elsif(sig_s)then	-- (eight steps of the CRC polynomial)
+				sigx:=sigw(15 downto 8) xor (x"0" & sigw(15 downto 12));
+				sigw<=(sigw(7 downto 0) & x"00") xor (sigx(3 downto 0) & x"000") xor ("000" & sigx & "00000") xor (x"00" & sigx) xor sigd;
+			end if;
+			if(fdstate=fs_putgo and trackno=x"00")then
+				sigup<='1';
+			end if;
+			if(fddone='1')then
+				if(emustate=es_fload0 or (emustate=es_fsave0 and sigup='1'))then
+					sig0<=sigw;
+				elsif(emustate=es_fload1 or (emustate=es_fsave1 and sigup='1'))then
+					sig1<=sigw;
+				end if;
+			end if;
 			if(ia_s)then
 				case ia_k is
 					when ib_allot => ia_b:=(x"00000"&"00"&allotidx&"00");
@@ -3103,6 +3337,321 @@ begin
 				end case;
 				img_addr<=ia24(ia_b+ia_o);	-- one adder for every image address the FSM sets
 			end if;
+					-- save and restore: last, so this wins
+			if(DIRSet='1')then
+				case to_integer(unsigned(DIR(178 downto 172))) is when 1 => fdstate<=fs_loadtbl0; when 2 => fdstate<=fs_loadtbl1; when 3 => fdstate<=fs_loadmode; when 4 => fdstate<=fs_loadshead; when 5 => fdstate<=fs_loadsheadw; when 6 => fdstate<=fs_loadsectorsl; when 7 => fdstate<=fs_loadsectorsh; when 8 => fdstate<=fs_psinit; when 9 => fdstate<=fs_psden; when 10 => fdstate<=fs_pslenl; when 11 => fdstate<=fs_pslenh; when 12 => fdstate<=fs_psadd; when 13 => fdstate<=fs_pschk; when 14 => fdstate<=fs_gap0; when 15 => fdstate<=fs_syncp; when 16 => fdstate<=fs_am0; when 17 => fdstate<=fs_am1; when 18 => fdstate<=fs_gap1; when 19 => fdstate<=fs_synci; when 20 => fdstate<=fs_iam0; when 21 => fdstate<=fs_iam1; when 22 => fdstate<=fs_iam2; when 23 => fdstate<=fs_C; when 24 => fdstate<=fs_H; when 25 => fdstate<=fs_R; when 26 => fdstate<=fs_N; when 27 => fdstate<=fs_crci0; when 28 => fdstate<=fs_crci1; when 29 => fdstate<=fs_ssizel; when 30 => fdstate<=fs_ssizeh; when 31 => fdstate<=fs_gap2; when 32 => fdstate<=fs_syncd; when 33 => fdstate<=fs_dam0; when 34 => fdstate<=fs_dam1; when 35 => fdstate<=fs_dam2; when 36 => fdstate<=fs_dat; when 37 => fdstate<=fs_crcd0; when 38 => fdstate<=fs_crcd1; when 39 => fdstate<=fs_gap3; when 40 => fdstate<=fs_gap4; when 41 => fdstate<=fs_nxtsector; when 42 => fdstate<=fs_nxttrack; when 43 => fdstate<=fs_scantrack; when 44 => fdstate<=fs_scaniam; when 45 => fdstate<=fs_crciam0; when 46 => fdstate<=fs_crciam1; when 47 => fdstate<=fs_crciam2; when 48 => fdstate<=fs_stC; when 49 => fdstate<=fs_stH; when 50 => fdstate<=fs_stR; when 51 => fdstate<=fs_stN; when 52 => fdstate<=fs_chkicrch; when 53 => fdstate<=fs_chkicrcl; when 54 => fdstate<=fs_stmod; when 55 => fdstate<=fs_stsectsizel; when 56 => fdstate<=fs_stsectsizeh; when 57 => fdstate<=fs_scandam; when 58 => fdstate<=fs_crcdam0; when 59 => fdstate<=fs_crcdam1; when 60 => fdstate<=fs_crcdam2; when 61 => fdstate<=fs_stdat; when 62 => fdstate<=fs_chkdatcrc; when 63 => fdstate<=fs_ststatus; when 64 => fdstate<=fs_svmode; when 65 => fdstate<=fs_svsize; when 66 => fdstate<=fs_allot; when 67 => fdstate<=fs_allotchk; when 68 => fdstate<=fs_reloc; when 69 => fdstate<=fs_phscan; when 70 => fdstate<=fs_phclrw; when 71 => fdstate<=fs_phnext; when 72 => fdstate<=fs_relocw; when 73 => fdstate<=fs_putgo; when 74 => fdstate<=fs_savenexttrack; when 75 => fdstate<=fs_ovs0; when 76 => fdstate<=fs_ovs1; when 77 => fdstate<=fs_ovs2; when 78 => fdstate<=fs_ovm0; when 79 => fdstate<=fs_ovm1; when 80 => fdstate<=fs_ovm2; when 81 => fdstate<=fs_ovm3; when 82 => fdstate<=fs_ovm4; when 83 => fdstate<=fs_ovm5; when 84 => fdstate<=fs_ovm6; when 85 => fdstate<=fs_ovm6s; when 86 => fdstate<=fs_ovm7; when 87 => fdstate<=fs_ovi0; when 88 => fdstate<=fs_ovi1s; when 89 => fdstate<=fs_ovi1; when 90 => fdstate<=fs_ovi2; when 91 => fdstate<=fs_ovi3; when 92 => fdstate<=fs_ovi4; when 93 => fdstate<=fs_ovi5; when 94 => fdstate<=fs_ovn0; when 95 => fdstate<=fs_ovn1; when 96 => fdstate<=fs_ovres; when 97 => fdstate<=fs_pl0; when 98 => fdstate<=fs_plh0; when 99 => fdstate<=fs_plh1; when 100 => fdstate<=fs_plh2; when 101 => fdstate<=fs_plh3; when 102 => fdstate<=fs_plh4; when 103 => fdstate<=fs_plh5; when 104 => fdstate<=fs_plh6; when 105 => fdstate<=fs_plh7; when 106 => fdstate<=fs_plf0; when 107 => fdstate<=fs_plf1; when 108 => fdstate<=fs_plf2; when 109 => fdstate<=fs_plf2b; when 110 => fdstate<=fs_plf3; when 111 => fdstate<=fs_pls0; when 112 => fdstate<=fs_pls1; when 113 => fdstate<=fs_plf6; when 114 => fdstate<=fs_plr0; when 115 => fdstate<=fs_plr1; when 116 => fdstate<=fs_plr2; when 117 => fdstate<=fs_plf8; when 118 => fdstate<=fs_plend; when 119 => fdstate<=fs_plfill; when 120 => fdstate<=fs_saveend; when others => fdstate<=fs_idle; end case;
+				ovl<=DIR(179);
+				ovlseen<=DIR(180);
+				ovlsmall<=DIR(181);
+				if(to_integer(unsigned(DIR(212 downto 182)))>(64)-(0))then fcnt<=0; else fcnt<=to_integer(unsigned(DIR(212 downto 182)))+(0); end if;
+				ovlkeep<=DIR(213);
+				ovlcopy<=DIR(214);
+				if(to_integer(unsigned(DIR(245 downto 215)))>(64)-(0))then fn<=0; else fn<=to_integer(unsigned(DIR(245 downto 215)))+(0); end if;
+				if(to_integer(unsigned(DIR(276 downto 246)))>(64)-(0))then bj<=0; else bj<=to_integer(unsigned(DIR(276 downto 246)))+(0); end if;
+				bpos<=DIR(290 downto 277);
+				t_we<=DIR(291);
+				fp_we<=DIR(292);
+				fh_we<=DIR(293);
+				ovl_we<=DIR(294);
+				t_ra<=DIR(299 downto 295);
+				fp_ra<=DIR(305 downto 300);
+				fh_ra<=DIR(311 downto 306);
+				ovmode<=DIR(312);
+				ct_we<=DIR(313);
+				csi_we<=DIR(314);
+				csp_we<=DIR(315);
+				cfh_we<=DIR(316);
+				ct_ra<=DIR(322 downto 317);
+				csi_ra<=DIR(328 downto 323);
+				csp_ra<=DIR(334 downto 329);
+				cfh_ra<=DIR(340 downto 335);
+				mfm<=DIR(341);
+				trackno<=DIR(349 downto 342);
+				track_curaddr<=DIR(363 downto 350);
+				img_rd<=DIR(364);
+				img_wr<=DIR(365);
+				img_sync<=DIR(366);
+				img_wrdat<=DIR(374 downto 367);
+				trackrd<=DIR(375);
+				trackwr<=DIR(376);
+				tracksync<=DIR(377);
+				crcclr<=DIR(378);
+				crcwr<=DIR(379);
+				crcwrdat<=DIR(387 downto 380);
+				numsect<=DIR(403 downto 388);
+				sectcount<=DIR(419 downto 404);
+				fddone<=DIR(420);
+				diskmode0<=DIR(422 downto 421);
+				diskmode1<=DIR(424 downto 423);
+				diskmode<=DIR(426 downto 425);
+				ddmode<=DIR(427);
+				dstep0<=DIR(428);
+				dstep1<=DIR(429);
+				trackwrote<=DIR(430);
+				fde_modeset<=DIR(432 downto 431);
+				img_unit<=DIR(433);
+				tbladdr<=DIR(441 downto 434);
+				wrprot<=DIR(443 downto 442);
+				ddm<=DIR(445 downto 444);
+				cursecthead<=x"00" & DIR(469 downto 446);	-- below 16MB (ia24)
+				ovl_wd<=DIR(478);
+				trackwrdat<=DIR(494 downto 479);
+				if(to_integer(unsigned(DIR(525 downto 495)))>(2047)-(0))then bytecount<=0; else bytecount<=to_integer(unsigned(DIR(525 downto 495)))+(0); end if;
+				pscnt<=DIR(541 downto 526);
+				psaddr<=x"00" & DIR(565 downto 542);	-- below 16MB (ia24)
+				pssum<=DIR(591 downto 574);
+				pssum2<=DIR(605 downto 592);
+				psov<=DIR(610);
+				ps4k<=DIR(611);
+				usestd<=DIR(612);
+				pslen<=DIR(628 downto 613);
+				sectstatus<=DIR(636 downto 629);
+				deleted<=DIR(637);
+				sectlen<=DIR(653 downto 638);
+				nxtsecthead<=x"00" & DIR(677 downto 654);	-- below 16MB (ia24)
+				ovlimg<=x"00" & DIR(709 downto 686);	-- below 16MB (ia24)
+				if(to_integer(unsigned(DIR(748 downto 718)))>(127)-(0))then gap3sel<=0; else gap3sel<=to_integer(unsigned(DIR(748 downto 718)))+(0); end if;
+				ovlstart<=DIR(762 downto 749);
+				ovllen<=DIR(778 downto 763);
+				soff<=DIR(794 downto 779);
+				sr<=DIR(858 downto 795);
+				if(to_integer(unsigned(DIR(889 downto 859)))>(64)-(0))then tn<=0; else tn<=to_integer(unsigned(DIR(889 downto 859)))+(0); end if;
+				bcap<=DIR(903 downto 890);
+				mhead<=x"00" & DIR(927 downto 904);	-- below 16MB (ia24)
+				if(to_integer(unsigned(DIR(966 downto 936)))>(64)-(0))then mj<=0; else mj<=to_integer(unsigned(DIR(966 downto 936)))+(0); end if;
+				if(to_integer(unsigned(DIR(997 downto 967)))>(64)-(0))then mk<=0; else mk<=to_integer(unsigned(DIR(997 downto 967)))+(0); end if;
+				fany<=DIR(998);
+				pgood<=DIR(999);
+				ovlbad<=DIR(1000);
+				sbyte<=DIR(1008 downto 1001);
+				if(to_integer(unsigned(DIR(1039 downto 1009)))>(7)-(0))then sbit<=0; else sbit<=to_integer(unsigned(DIR(1039 downto 1009)))+(0); end if;
+				t_wa<=DIR(1044 downto 1040);
+				t_wd<=DIR(1090 downto 1045);
+				fh_wa<=DIR(1096 downto 1091);
+				fh_wd<=x"00" & DIR(1120 downto 1097);	-- below 16MB (ia24)
+				mchrn<=DIR(1160 downto 1129);
+				mlen16<=DIR(1184 downto 1169);
+				mstb0<=DIR(1185);
+				if(to_integer(unsigned(DIR(1223 downto 1193)))>(64)-(0))then mq<=0; else mq<=to_integer(unsigned(DIR(1223 downto 1193)))+(0); end if;
+				fp_wa<=DIR(1229 downto 1224);
+				fp_wd<=DIR(1244 downto 1230);
+				pend<=DIR(1261 downto 1245);
+				minstep<=DIR(1275 downto 1262);
+				if(to_integer(unsigned(DIR(1306 downto 1276)))>(64)-(0))then ilo<=0; else ilo<=to_integer(unsigned(DIR(1306 downto 1276)))+(0); end if;
+				prevok<=DIR(1307);
+				ilopos<=DIR(1321 downto 1308);
+				if(to_integer(unsigned(DIR(1352 downto 1322)))>(64)-(0))then ihi<=0; else ihi<=to_integer(unsigned(DIR(1352 downto 1322)))+(0); end if;
+				ifill<=DIR(1366 downto 1353);
+				inum<=DIR(1373 downto 1367);
+				iq<=DIR(1394 downto 1381);
+				ovacc<=DIR(1415 downto 1395);
+				bcapn<=DIR(1436 downto 1423);
+				if(to_integer(unsigned(DIR(1498 downto 1468)))>(64)-(0))then pn<=0; else pn<=to_integer(unsigned(DIR(1498 downto 1468)))+(0); end if;
+				pany<=DIR(1562);
+				pnxt<=DIR(1578 downto 1563);
+				plast<=DIR(1594 downto 1579);
+				pst<=DIR(1634 downto 1627);
+				csi_wa<=DIR(1656 downto 1651);
+				csi_wd<=DIR(1712 downto 1657);
+				cfh_wa<=DIR(1718 downto 1713);
+				cfh_wd<=x"00" & DIR(1742 downto 1719);	-- below 16MB (ia24)
+				pset<=DIR(1751);
+				pfound<=DIR(1752);
+				ppar<=DIR(1758 downto 1753);
+				mpar<=DIR(1795 downto 1790);
+				mrel<=DIR(1809 downto 1796);
+				ppos<=DIR(1825 downto 1810);
+				phow<=DIR(1827 downto 1826);
+				if(to_integer(unsigned(DIR(1858 downto 1828)))>(64)-(0))then ptstart<=0; else ptstart<=to_integer(unsigned(DIR(1858 downto 1828)))+(0); end if;
+				ct_wa<=DIR(1936 downto 1931);
+				ct_wd<=DIR(1988 downto 1937);
+				ichrn<=DIR(2051 downto 2020);
+				ipos<=DIR(2067 downto 2052);
+				csp_wa<=DIR(2073 downto 2068);
+				csp_wd<=DIR(2096 downto 2074);
+				scanlim<=DIR(2128 downto 2097);
+				scan_fmwords<=DIR(2142 downto 2129);
+				disksize<=x"00" & DIR(2166 downto 2143);	-- below 16MB (ia24)
+				disksize0<=DIR(2206 downto 2175);
+				curfsize<=DIR(2238 downto 2207);
+				relok<=DIR(2239);
+				sizechg<=DIR(2240);
+				phdone<=DIR(2241);
+				newlen<=DIR(2273 downto 2242);
+				if(to_integer(unsigned(DIR(2304 downto 2274)))>(4)-(0))then idcnt<=0; else idcnt<=to_integer(unsigned(DIR(2304 downto 2274)))+(0); end if;
+				bound<=DIR(2336 downto 2305);
+				allotidx<=DIR(2344 downto 2337);
+				if(to_integer(unsigned(DIR(2375 downto 2345)))>(7)-(0))then wbyte<=0; else wbyte<=to_integer(unsigned(DIR(2375 downto 2345)))+(0); end if;
+				img_addr<=x"00" & DIR(2399 downto 2376);	-- below 16MB (ia24)
+				if(to_integer(unsigned(DIR(2438 downto 2408)))>(3)-(0))then swait:=0; else swait:=to_integer(unsigned(DIR(2438 downto 2408)))+(0); end if;
+				ambuf0:=DIR(2448 downto 2439);
+				ambuf1:=DIR(2458 downto 2449);
+				ambuf2:=DIR(2468 downto 2459);
+				ambuf3:=DIR(2478 downto 2469);
+				sig0<=sig0;
+				sig1<=sig1;
+				sigw<=sigw;
+				sigup<=sigup;
+			elsif(HOLD='1')then
+				sig0<=sig0;
+				sig1<=sig1;
+				sigw<=sigw;
+				sigup<=sigup;
+				fdstate<=fdstate;
+				ovl<=ovl;
+				ovlseen<=ovlseen;
+				ovlsmall<=ovlsmall;
+				fcnt<=fcnt;
+				ovlkeep<=ovlkeep;
+				ovlcopy<=ovlcopy;
+				fn<=fn;
+				bj<=bj;
+				bpos<=bpos;
+				t_we<=t_we;
+				fp_we<=fp_we;
+				fh_we<=fh_we;
+				ovl_we<=ovl_we;
+				t_ra<=t_ra;
+				fp_ra<=fp_ra;
+				fh_ra<=fh_ra;
+				ovmode<=ovmode;
+				ct_we<=ct_we;
+				csi_we<=csi_we;
+				csp_we<=csp_we;
+				cfh_we<=cfh_we;
+				ct_ra<=ct_ra;
+				csi_ra<=csi_ra;
+				csp_ra<=csp_ra;
+				cfh_ra<=cfh_ra;
+				mfm<=mfm;
+				trackno<=trackno;
+				track_curaddr<=track_curaddr;
+				img_rd<=img_rd;
+				img_wr<=img_wr;
+				img_sync<=img_sync;
+				img_wrdat<=img_wrdat;
+				trackrd<=trackrd;
+				trackwr<=trackwr;
+				tracksync<=tracksync;
+				crcclr<=crcclr;
+				crcwr<=crcwr;
+				crcwrdat<=crcwrdat;
+				numsect<=numsect;
+				sectcount<=sectcount;
+				fddone<=fddone;
+				diskmode0<=diskmode0;
+				diskmode1<=diskmode1;
+				diskmode<=diskmode;
+				ddmode<=ddmode;
+				dstep0<=dstep0;
+				dstep1<=dstep1;
+				trackwrote<=trackwrote;
+				fde_modeset<=fde_modeset;
+				img_unit<=img_unit;
+				tbladdr<=tbladdr;
+				wrprot<=wrprot;
+				ddm<=ddm;
+				cursecthead<=cursecthead;
+				ovl_wd<=ovl_wd;
+				trackwrdat<=trackwrdat;
+				bytecount<=bytecount;
+				pscnt<=pscnt;
+				psaddr<=psaddr;
+				pssum<=pssum;
+				pssum2<=pssum2;
+				psov<=psov;
+				ps4k<=ps4k;
+				usestd<=usestd;
+				pslen<=pslen;
+				sectstatus<=sectstatus;
+				deleted<=deleted;
+				sectlen<=sectlen;
+				nxtsecthead<=nxtsecthead;
+				ovlimg<=ovlimg;
+				gap3sel<=gap3sel;
+				ovlstart<=ovlstart;
+				ovllen<=ovllen;
+				soff<=soff;
+				sr<=sr;
+				tn<=tn;
+				bcap<=bcap;
+				mhead<=mhead;
+				mj<=mj;
+				mk<=mk;
+				fany<=fany;
+				pgood<=pgood;
+				ovlbad<=ovlbad;
+				sbyte<=sbyte;
+				sbit<=sbit;
+				t_wa<=t_wa;
+				t_wd<=t_wd;
+				fh_wa<=fh_wa;
+				fh_wd<=fh_wd;
+				mchrn<=mchrn;
+				mlen16<=mlen16;
+				mstb0<=mstb0;
+				mq<=mq;
+				fp_wa<=fp_wa;
+				fp_wd<=fp_wd;
+				pend<=pend;
+				minstep<=minstep;
+				ilo<=ilo;
+				prevok<=prevok;
+				ilopos<=ilopos;
+				ihi<=ihi;
+				ifill<=ifill;
+				inum<=inum;
+				iq<=iq;
+				ovacc<=ovacc;
+				bcapn<=bcapn;
+				pn<=pn;
+				pany<=pany;
+				pnxt<=pnxt;
+				plast<=plast;
+				pst<=pst;
+				csi_wa<=csi_wa;
+				csi_wd<=csi_wd;
+				cfh_wa<=cfh_wa;
+				cfh_wd<=cfh_wd;
+				pset<=pset;
+				pfound<=pfound;
+				ppar<=ppar;
+				mpar<=mpar;
+				mrel<=mrel;
+				ppos<=ppos;
+				phow<=phow;
+				ptstart<=ptstart;
+				ct_wa<=ct_wa;
+				ct_wd<=ct_wd;
+				ichrn<=ichrn;
+				ipos<=ipos;
+				csp_wa<=csp_wa;
+				csp_wd<=csp_wd;
+				scanlim<=scanlim;
+				scan_fmwords<=scan_fmwords;
+				disksize<=disksize;
+				disksize0<=disksize0;
+				curfsize<=curfsize;
+				relok<=relok;
+				sizechg<=sizechg;
+				phdone<=phdone;
+				newlen<=newlen;
+				idcnt<=idcnt;
+				bound<=bound;
+				allotidx<=allotidx;
+				wbyte<=wbyte;
+				img_addr<=img_addr;
+				swait:=swait_ss;
+				ambuf0:=ambuf0_ss;
+				ambuf1:=ambuf1_ss;
+				ambuf2:=ambuf2_ss;
+				ambuf3:=ambuf3_ss;
+			end if;
+			swait_ss<=swait;
+			ambuf0_ss<=ambuf0;
+			ambuf1_ss<=ambuf1;
+			ambuf2_ss<=ambuf2;
+			ambuf3_ss<=ambuf3;
 		end if;
 	end process;
 	
@@ -3138,6 +3687,12 @@ begin
 			elsif(trackwr='1' and trackwrdat(9)='0')then
 				track_fmwords<=track_fmwords+1;
 			end if;
+					-- save and restore: last, so this wins
+			if(DIRSet='1')then
+				track_fmwords<=DIR(2492 downto 2479);
+			elsif(HOLD='1')then
+				track_fmwords<=track_fmwords;
+			end if;
 		end if;
 	end process;
 
@@ -3161,7 +3716,7 @@ begin
 
 		clk		=>sclk,
 		rstn	=>rstn
-	);
+	,SS_HOLD=>HOLD,SS_REG=>REG(3058 downto 3002),SS_DIRSet=>DIRSet,SS_DIR=>DIR(3058 downto 3002));
 
 	
 	fec	:fecbuf port map(
@@ -3188,11 +3743,12 @@ begin
 		if(rstn='0')then
 			curfbhaddr<=(others=>'1');
 			fbufstate<=ss_idle;
-			fec_ramrd<='0';
-			fec_ramwr<='0';
-			fec_ramaddrh<=(others=>'0');
+			fec_ramrd_ss<='0';
+			fec_ramwr_ss<='0';
+			fec_ramaddrh_ss<=(others=>'0');
 			fbwr<='0';
 			wrote:='0';
+			wrote_ss2<='0';
 		elsif(sclk' event and sclk='1')then
 			fbwr<='0';
 			case fbufstate is
@@ -3200,12 +3756,12 @@ begin
 				if(trackrd='1')then
 					if(curfbhaddr/=trackaddr(22 downto 8))then
 						if(wrote='1')then
-							fec_ramwr<='1';
+							fec_ramwr_ss<='1';
 							fbufstate<=ss_rwrite;
 						else
-							fec_ramaddrh<=trackaddr(22 downto 8);
+							fec_ramaddrh_ss<=trackaddr(22 downto 8);
 							curfbhaddr<=trackaddr(22 downto 8);
-							fec_ramrd<='1';
+							fec_ramrd_ss<='1';
 							fbufstate<=ss_read;
 						end if;
 					end if;
@@ -3215,36 +3771,36 @@ begin
 						wrote:='1';
 					else
 						if(wrote='1')then
-							fec_ramwr<='1';
+							fec_ramwr_ss<='1';
 							fbufstate<=ss_write;
 						else
-							fec_ramaddrh<=trackaddr(22 downto 8);
+							fec_ramaddrh_ss<=trackaddr(22 downto 8);
 							curfbhaddr<=trackaddr(22 downto 8);
-							fec_ramrd<='1';
+							fec_ramrd_ss<='1';
 							fbufstate<=ss_wread;
 						end if;
 					end if;
 				elsif(tracksync='1')then
 					if(wrote='1')then
-						fec_ramwr<='1';
+						fec_ramwr_ss<='1';
 						fbufstate<=ss_sync;
 					end if;
 				end if;
 			when ss_rwrite =>
 				if(fec_rambusy='1')then
-					fec_ramwr<='0';
+					fec_ramwr_ss<='0';
 					fbufstate<=ss_rwrite2;
 				end if;
 			when ss_rwrite2 =>
 				if(fec_rambusy='0')then
-					fec_ramaddrh<=trackaddr(22 downto 8);
+					fec_ramaddrh_ss<=trackaddr(22 downto 8);
 					curfbhaddr<=trackaddr(22 downto 8);
-					fec_ramrd<='1';
+					fec_ramrd_ss<='1';
 					fbufstate<=ss_read;
 				end if;
 			when ss_read =>
 				if(fec_rambusy='1')then
-					fec_ramrd<='0';
+					fec_ramrd_ss<='0';
 					fbufstate<=ss_read2;
 				end if;
 			when ss_read2 =>
@@ -3254,20 +3810,20 @@ begin
 				end if;
 			when ss_write =>
 				if(fec_rambusy='1')then
-					fec_ramwr<='0';
+					fec_ramwr_ss<='0';
 					fbufstate<=ss_write2;
 				end if;
 			when ss_write2 =>
 				if(fec_rambusy='0')then
-					fec_ramaddrh<=trackaddr(22 downto 8);
+					fec_ramaddrh_ss<=trackaddr(22 downto 8);
 					curfbhaddr<=trackaddr(22 downto 8);
-					fec_ramrd<='1';
+					fec_ramrd_ss<='1';
 					wrote:='0';
 					fbufstate<=ss_wread;
 				end if;
 			when ss_wread =>
 				if(fec_rambusy='1')then
-					fec_ramrd<='0';
+					fec_ramrd_ss<='0';
 					fbufstate<=ss_wread2;
 				end if;
 			when ss_wread2 =>
@@ -3278,7 +3834,7 @@ begin
 				end if;
 			when ss_sync =>
 				if(fec_rambusy='1')then
-					fec_ramwr<='0';
+					fec_ramwr_ss<='0';
 					fbufstate<=ss_sync2;
 				end if;
 			when ss_sync2 =>
@@ -3289,6 +3845,25 @@ begin
 			when others =>
 				fbufstate<=ss_idle;
 			end case;
+					-- save and restore: last, so this wins
+			if(DIRSet='1')then
+				curfbhaddr<=DIR(2507 downto 2493);
+				case to_integer(unsigned(DIR(2511 downto 2508))) is when 1 => fbufstate<=ss_rwrite; when 2 => fbufstate<=ss_rwrite2; when 3 => fbufstate<=ss_read; when 4 => fbufstate<=ss_read2; when 5 => fbufstate<=ss_wread; when 6 => fbufstate<=ss_wread2; when 7 => fbufstate<=ss_write; when 8 => fbufstate<=ss_write2; when 9 => fbufstate<=ss_sync; when 10 => fbufstate<=ss_sync2; when others => fbufstate<=ss_idle; end case;
+				fec_ramrd_ss<=DIR(2512);
+				fec_ramwr_ss<=DIR(2513);
+				fec_ramaddrh_ss<=DIR(2528 downto 2514);
+				fbwr<=DIR(2529);
+				wrote:=DIR(2530);
+			elsif(HOLD='1')then
+				curfbhaddr<=curfbhaddr;
+				fbufstate<=fbufstate;
+				fec_ramrd_ss<=fec_ramrd_ss;
+				fec_ramwr_ss<=fec_ramwr_ss;
+				fec_ramaddrh_ss<=fec_ramaddrh_ss;
+				fbwr<=fbwr;
+				wrote:=wrote_ss2;
+			end if;
+			wrote_ss2<=wrote;
 		end if;
 	end process;
 	
@@ -3321,7 +3896,7 @@ begin
 		ramwait		=>fde_ramwait,
 
 		rdfdmode		=>"0000" & diskmode1 & diskmode0,
-		-- curfdmode	=>fde_wrmode,
+		curfdmode	=>fde_wrmode,
 		modeset		=>"00" & fde_modeset,
 		dstep		=>"00" & dstep1 & dstep0,
 		-- wrote			=>fde_wrote,
@@ -3345,7 +3920,7 @@ begin
 
 		clk			=>fclk,
 		rstn			=>rstn
-	);
+	,HOLD=>HOLD,REG=>REG(4126 downto 3059),DIRSet=>DIRSet,DIR=>DIR(4126 downto 3059),WRIDLE=>SSWRIDLE);
 	fdc_track0n<=	fde_track0n when fdc_useln="10" else
 						fde_track0n when fdc_useln="01" else
 						'1';
@@ -3425,11 +4000,13 @@ begin
 			lba_sasi<=(others=>'0');
 			cur_slba<=(others=>'1');
 			wrote:='0';
-			mist_rd(bit_sasi)<='0';
-			mist_wr(bit_sasi)<='0';
+			mist_rd_ss(bit_sasi)<='0';
+			mist_wr_ss(bit_sasi)<='0';
 			sasibufwr<='0';
 			sasidone<='0';
 			swait:=0;
+			wrote_ss3<='0';
+			swait_ss2<=0;
 		elsif(sclk' event and sclk='1')then
 			sasibufwr<='0';
 			sasidone<='0';
@@ -3441,12 +4018,12 @@ begin
 					if(sasi_rdreq2='1')then
 						if(sasi_lba(20 downto 1)/=cur_slba(19 downto 0))then
 							if(wrote='1')then
-								mist_wr(bit_sasi)<='1';
+								mist_wr_ss(bit_sasi)<='1';
 								sasibufstate<=ss_rwrite;
 							else
 								cur_slba<=allzero(31 downto 20) & sasi_lba(20 downto 1);
 								lba_sasi<=allzero(31 downto 20) & sasi_lba(20 downto 1);
-								mist_rd(bit_sasi)<='1';
+								mist_rd_ss(bit_sasi)<='1';
 								sasibufstate<=ss_read;
 							end if;
 						else
@@ -3458,18 +4035,18 @@ begin
 							sasidone<='1';
 						else
 							if(wrote='1')then
-								mist_wr(bit_sasi)<='1';
+								mist_wr_ss(bit_sasi)<='1';
 								sasibufstate<=ss_write;
 							else
 								cur_slba<=allzero(31 downto 20) & sasi_lba(20 downto 1);
 								lba_sasi<=allzero(31 downto 20) & sasi_lba(20 downto 1);
-								mist_rd(bit_sasi)<='1';
+								mist_rd_ss(bit_sasi)<='1';
 								sasibufstate<=ss_wread;
 							end if;
 						end if;
 					elsif(sasi_syreq2='1')then
 						if(wrote='1')then
-							mist_wr(bit_sasi)<='1';
+							mist_wr_ss(bit_sasi)<='1';
 							sasibufstate<=ss_sync;
 						else
 							sasidone<='1';
@@ -3477,7 +4054,7 @@ begin
 					end if;
 				when ss_rwrite =>
 					if(mist_ack(bit_sasi)='1')then
-						mist_wr(bit_sasi)<='0';
+						mist_wr_ss(bit_sasi)<='0';
 						sasibufstate<=ss_rwrite2;
 					end if;
 				when ss_rwrite2 =>
@@ -3485,12 +4062,12 @@ begin
 						wrote:='0';
 						cur_slba<=allzero(31 downto 20) & sasi_lba(20 downto 1);
 						lba_sasi<=allzero(31 downto 20) & sasi_lba(20 downto 1);
-						mist_rd(bit_sasi)<='1';
+						mist_rd_ss(bit_sasi)<='1';
 						sasibufstate<=ss_read;
 					end if;
 				when ss_read =>
 					if(mist_ack(bit_sasi)='1')then
-						mist_rd(bit_sasi)<='0';
+						mist_rd_ss(bit_sasi)<='0';
 						sasibufstate<=ss_read2;
 					end if;
 				when ss_read2 =>
@@ -3500,20 +4077,20 @@ begin
 					end if;
 				when ss_write =>
 					if(mist_ack(bit_sasi)='1')then
-						mist_wr(bit_sasi)<='0';
+						mist_wr_ss(bit_sasi)<='0';
 						sasibufstate<=ss_write2;
 					end if;
 				when ss_write2 =>
 					if(mist_ack(bit_sasi)='0')then
 						cur_slba<=allzero(31 downto 20) & sasi_lba(20 downto 1);
 						lba_sasi<=allzero(31 downto 20) & sasi_lba(20 downto 1);
-						mist_rd(bit_sasi)<='1';
+						mist_rd_ss(bit_sasi)<='1';
 						wrote:='0';
 						sasibufstate<=ss_wread;
 					end if;
 				when ss_wread =>
 					if(mist_ack(bit_sasi)='1')then
-						mist_rd(bit_sasi)<='0';
+						mist_rd_ss(bit_sasi)<='0';
 						sasibufstate<=ss_wread2;
 					end if;
 				when ss_wread2 =>
@@ -3525,7 +4102,7 @@ begin
 					end if;
 				when ss_sync =>
 					if(mist_ack(bit_sasi)='1')then
-						mist_wr(bit_sasi)<='0';
+						mist_wr_ss(bit_sasi)<='0';
 						sasibufstate<=ss_sync2;
 					end if;
 				when ss_sync2 =>
@@ -3538,6 +4115,36 @@ begin
 					sasibufstate<=ss_idle;
 				end case;
 			end if;
+					-- save and restore: last, so this wins
+			if(DIRSet='1')then
+				case to_integer(unsigned(DIR(2534 downto 2531))) is when 1 => sasibufstate<=ss_rwrite; when 2 => sasibufstate<=ss_rwrite2; when 3 => sasibufstate<=ss_read; when 4 => sasibufstate<=ss_read2; when 5 => sasibufstate<=ss_wread; when 6 => sasibufstate<=ss_wread2; when 7 => sasibufstate<=ss_write; when 8 => sasibufstate<=ss_write2; when 9 => sasibufstate<=ss_sync; when 10 => sasibufstate<=ss_sync2; when others => sasibufstate<=ss_idle; end case;
+				lba_sasi<=DIR(2566 downto 2535);
+				cur_slba<=DIR(2598 downto 2567);
+				mist_rd_ss(bit_sasi)<=DIR(131);
+				mist_wr_ss(bit_sasi)<=DIR(135);
+				sasibufwr<=DIR(2599);
+				sasidone<=DIR(2600);
+				wrote:=DIR(2601);
+				if(to_integer(unsigned(DIR(2632 downto 2602)))>(2)-(0))then swait:=0; else swait:=to_integer(unsigned(DIR(2632 downto 2602)))+(0); end if;
+			elsif(HOLD='1')then
+				sasibufstate<=sasibufstate;
+				lba_sasi<=lba_sasi;
+				cur_slba<=cur_slba;
+				mist_rd_ss(bit_sasi)<=mist_rd_ss(bit_sasi);
+				mist_wr_ss(bit_sasi)<=mist_wr_ss(bit_sasi);
+				sasibufwr<=sasibufwr;
+				sasidone<=sasidone;
+				wrote:=wrote_ss3;
+				swait:=swait_ss2;
+			end if;
+			-- without SASI its requests are tied off and the machine never leaves ss_idle: said here so that synthesis sees it
+			if(not sasiuse)then
+				sasibufstate<=ss_idle;
+				mist_rd_ss(bit_sasi)<='0';
+				mist_wr_ss(bit_sasi)<='0';
+			end if;
+			wrote_ss3<=wrote;
+			swait_ss2<=swait;
 		end if;
 	end process;
 	
@@ -3549,6 +4156,10 @@ begin
 						mist_buffwr	when emustate=es_ssave else
 						'0';
 	
+	-- sramcont is not saved (its inputs are tied off in SUBunitsMiSTer): while frozen it gets no request,
+	-- whatever the words being written put in the registers that ask it
+	sram_ldreqg<=sram_ldreq and not HOLD;
+	sram_streqg<=sram_streq and not HOLD;
 	SRAMG: if(sramuse)generate
 	sram	:sramcont port map(
 		addr	=>sram_addr,
@@ -3556,12 +4167,12 @@ begin
 		wdat	=>sram_wdat,
 		wr		=>sramwr,
 		
-		ldreq		=>sram_ldreq,
-		streq		=>sram_streq,
+		ldreq		=>sram_ldreqg,
+		streq		=>sram_streqg,
 		done		=>sramdone,
 
-		mist_rd	=>mist_rd(bit_sram),
-		mist_wr	=>mist_wr(bit_sram),
+		mist_rd	=>mist_rd_ss(bit_sram),
+		mist_wr	=>mist_wr_ss(bit_sram),
 		mist_ack	=>mist_ack(bit_sram),
 		
 		mist_lba		=>lba_sram,
@@ -3577,8 +4188,8 @@ begin
 	SRAMN: if(not sramuse)generate
 		sram_rdat<=(others=>'0');
 		sramdone<='0';
-		mist_rd(bit_sram)<='0';
-		mist_wr(bit_sram)<='0';
+		mist_rd_ss(bit_sram)<='0';
+		mist_wr_ss(bit_sram)<='0';
 		lba_sram<=(others=>'0');
 		sram_bufout<=(others=>'0');
 	end generate;
@@ -3616,8 +4227,9 @@ begin
 			cfh_q<=x"00" & cfhram(conv_integer(cfh_ra));
 			if(ovl_we='1')then
 				ovlram(conv_integer(img_unit & trackno))<=ovl_wd;
+				ovlram_b(conv_integer(img_unit & trackno))<=ovl_wd;
 			end if;
-			ovl_q<=ovlram(conv_integer(img_unit & trackno));
+			ovl_qr<=ovlram(conv_integer(img_unit & trackno));
 			--head position of the selected drive (fclk; it changes only on a step)
 			fdtrk1<=fde_ramaddrw(23 downto 14);
 			fdtrk2<=fdtrk1;
@@ -3625,19 +4237,287 @@ begin
 				headpos(conv_integer(fdtrk2(8 downto 8)))<=fdtrk2(7 downto 1);
 			end if;
 			--look up drive & side wpsel; 2D: two head steps per track, odd positions hold no track
+			--(it runs on while HOLD is '1': after a load ovlwpb is then that of the heads loaded)
 			wpsel<=wpsel+1;
 			wpselq<=wpsel;
+			wpq<=ovlram_b(conv_integer(wp_ra));
+			ovl_of<='0';
 			if(ddm(conv_integer(wpsel(1 downto 1)))='1')then
-				wpq<=ovlram(conv_integer(wpsel(1) & headpos(conv_integer(wpsel(1 downto 1))) & wpsel(0)));
 				wpval<='1';
 			else
-				wpq<=ovlram(conv_integer(wpsel(1) & '0' & headpos(conv_integer(wpsel(1 downto 1)))(6 downto 1) & wpsel(0)));
 				wpval<=not headpos(conv_integer(wpsel(1 downto 1)))(0);
 			end if;
 			ovlwpb(conv_integer(wpselq))<=wpq and wpval;
+					-- save and restore: last, so this wins
+			if(DIRSet='1')then
+				t_q<=DIR(2678 downto 2633);
+				fp_q<=DIR(2693 downto 2679);
+				fh_q<=x"00" & DIR(2717 downto 2694);	-- below 16MB (ia24)
+				ct_q<=DIR(2777 downto 2726);
+				csi_q<=DIR(2833 downto 2778);
+				csp_q<=DIR(2856 downto 2834);
+				cfh_q<=x"00" & DIR(2880 downto 2857);	-- below 16MB (ia24)
+				ovl_of<='1'; ovl_ov<=DIR(2889);
+				fdtrk1<=DIR(2899 downto 2890);
+				fdtrk2<=DIR(2909 downto 2900);
+				headpos(0)<=DIR(2910+0*((6)-(0)+1)+((6)-(0)+1)-1 downto 2910+0*((6)-(0)+1)); headpos(1)<=DIR(2910+1*((6)-(0)+1)+((6)-(0)+1)-1 downto 2910+1*((6)-(0)+1));
+			elsif(HOLD='1')then
+				t_q<=t_q;
+				fp_q<=fp_q;
+				fh_q<=fh_q;
+				ct_q<=ct_q;
+				csi_q<=csi_q;
+				csp_q<=csp_q;
+				cfh_q<=cfh_q;
+				ovl_of<='1'; ovl_ov<=ovl_q;
+				fdtrk1<=fdtrk1;
+				fdtrk2<=fdtrk2;
+				headpos<=headpos;
+			end if;
 		end if;
 	end process;
 
+	ovl_q<=ovl_ov when ovl_of='1' else ovl_qr;
+	wp_ra<=wpsel(1) & headpos(conv_integer(wpsel(1 downto 1))) & wpsel(0) when ddm(conv_integer(wpsel(1 downto 1)))='1' else
+		wpsel(1) & '0' & headpos(conv_integer(wpsel(1 downto 1)))(6 downto 1) & wpsel(0);
+	-- Save and restore: idle now and on the clock before. Then the clock that left the last transfer state
+	-- (and set a RAM write enable or a strobe with it) is past, every *_we and strobe is 0, and the transfer
+	-- registers that the next transfer writes before it reads them are not read again before
+	-- that. ssidle_d is outside the machine (not in REG): it only says when a save may be kept
+	ssidle_c<='1' when emustate=es_IDLE and fdstate=fs_idle and proc_begin='0' and sbufstate=ss_idle and fbufstate=ss_idle and sasibufstate=ss_idle else '0';
+	process(sclk,rstn)begin
+		if(rstn='0')then
+			ssidle_d<='0';
+		elsif(sclk' event and sclk='1')then
+			ssidle_d<=ssidle_c;
+		end if;
+	end process;
+	SSIDLE<=ssidle_c and ssidle_d;
+	SSSIG(31 downto 16)<=sig1 when fdc_indiskb(1)='1' else (others=>'0');
+	SSSIG(15 downto 0)<=sig0 when fdc_indiskb(0)='1' else (others=>'0');
+	SSDK<=diskmode1(1) & fde_wrmode(3) & diskmode0(1) & fde_wrmode(1) & ddm & fdc_indiskb;
+
+	REG(2930+4-1 downto 0)<=ovlwpb &
+		wpval &
+		wpq &
+		wpselq &
+		wpsel &
+		headpos(1) & headpos(0) &
+		fdtrk2 &
+		fdtrk1 &
+		ovl_q &
+		cfh_q &
+		csp_q &
+		csi_q &
+		ct_q &
+		fh_q &
+		fp_q &
+		t_q &
+		std_logic_vector(to_unsigned(swait_ss2-(0),31)) &
+		wrote_ss3 &
+		sasidone &
+		sasibufwr &
+		cur_slba &
+		lba_sasi &
+		std_logic_vector(to_unsigned(sbufstate_t'pos(sasibufstate),4)) &
+		wrote_ss2 &
+		fbwr &
+		fec_ramaddrh_ss &
+		fec_ramwr_ss &
+		fec_ramrd_ss &
+		std_logic_vector(to_unsigned(sbufstate_t'pos(fbufstate),4)) &
+		curfbhaddr &
+		track_fmwords &
+		ambuf3_ss &
+		ambuf2_ss &
+		ambuf1_ss &
+		ambuf0_ss &
+		std_logic_vector(to_unsigned(swait_ss-(0),31)) &
+		img_addr &
+		std_logic_vector(to_unsigned(wbyte-(0),31)) &
+		allotidx &
+		bound &
+		std_logic_vector(to_unsigned(idcnt-(0),31)) &
+		newlen &
+		phdone &
+		sizechg &
+		relok &
+		curfsize &
+		disksize0 &
+		disksize &
+		scan_fmwords &
+		scanlim &
+		csp_wd &
+		csp_wa &
+		ipos &
+		ichrn &
+		"0000000000000000000000000000000" &
+		ct_wd &
+		ct_wa &
+		"00000000000000000000000000000000000000000000000000000000" &
+		"0000000000000000" &
+		std_logic_vector(to_unsigned(ptstart-(0),31)) &
+		phow &
+		ppos &
+		mrel &
+		mpar &
+		"0000000000000000000000000000000" &
+		ppar &
+		pfound &
+		pset &
+		cfh_wd &
+		cfh_wa &
+		csi_wd &
+		csi_wa &
+		"0000000000000000" &
+		pst &
+		"00000000000000000000000000000000" &
+		plast &
+		pnxt &
+		pany &
+		"0000000000000000000000000000000" &
+		"00000000000000000000000000000000" &
+		std_logic_vector(to_unsigned(pn-(0),31)) &
+		"0000000000000000000000000000000" &
+		bcapn &
+		("0000000" & ovacc) &
+		iq &
+		("0000000" & inum) &
+		ifill &
+		std_logic_vector(to_unsigned(ihi-(0),31)) &
+		ilopos &
+		prevok &
+		std_logic_vector(to_unsigned(ilo-(0),31)) &
+		minstep &
+		pend &
+		fp_wd &
+		fp_wa &
+		std_logic_vector(to_unsigned(mq-(0),31)) &
+		"0000000" & mstb0 &
+		mlen16 &
+		"00000000" &
+		mchrn &
+		fh_wd &
+		fh_wa &
+		t_wd &
+		t_wa &
+		std_logic_vector(to_unsigned(sbit-(0),31)) &
+		sbyte &
+		ovlbad &
+		pgood &
+		fany &
+		std_logic_vector(to_unsigned(mk-(0),31)) &
+		std_logic_vector(to_unsigned(mj-(0),31)) &
+		mhead &
+		bcap &
+		std_logic_vector(to_unsigned(tn-(0),31)) &
+		sr &
+		soff &
+		ovllen &
+		ovlstart &
+		std_logic_vector(to_unsigned(gap3sel-(0),31)) &
+		ovlimg &
+		nxtsecthead &
+		sectlen &
+		deleted &
+		sectstatus &
+		pslen &
+		usestd &
+		ps4k &
+		psov &
+		("0000" & pssum2) &
+		pssum &
+		psaddr &
+		pscnt &
+		std_logic_vector(to_unsigned(bytecount-(0),31)) &
+		trackwrdat &
+		ovl_wd &
+		cursecthead &
+		ddm &
+		wrprot &
+		tbladdr &
+		img_unit &
+		fde_modeset &
+		trackwrote &
+		dstep1 &
+		dstep0 &
+		ddmode &
+		diskmode &
+		diskmode1 &
+		diskmode0 &
+		fddone &
+		sectcount &
+		numsect &
+		crcwrdat &
+		crcwr &
+		crcclr &
+		tracksync &
+		trackwr &
+		trackrd &
+		img_wrdat &
+		img_sync &
+		img_wr &
+		img_rd &
+		track_curaddr &
+		trackno &
+		mfm &
+		cfh_ra &
+		csp_ra &
+		csi_ra &
+		ct_ra &
+		cfh_we &
+		csp_we &
+		csi_we &
+		ct_we &
+		ovmode &
+		fh_ra &
+		fp_ra &
+		t_ra &
+		ovl_we &
+		fh_we &
+		fp_we &
+		t_we &
+		bpos &
+		std_logic_vector(to_unsigned(bj-(0),31)) &
+		std_logic_vector(to_unsigned(fn-(0),31)) &
+		ovlcopy &
+		ovlkeep &
+		std_logic_vector(to_unsigned(fcnt-(0),31)) &
+		ovlsmall &
+		ovlseen &
+		ovl &
+		std_logic_vector(to_unsigned(fdstate_t'pos(fdstate),7)) &
+		wrote_ss &
+		sbufwr &
+		cur_unit &
+		cur_lba &
+		mist_wr_ss &
+		mist_rd_ss &
+		lba_fdd &
+		std_logic_vector(to_unsigned(sbufstate_t'pos(sbufstate),4)) &
+		sasispend_ss &
+		sasirpend_ss &
+		sasiwpend_ss &
+		sload_ss &
+		sstore_ss &
+		fdstore_ss &
+		fdload_ss &
+		lmount_ss &
+		fsize1 &
+		fsize0 &
+		svmount &
+		sasien &
+		sramen &
+		sram_streq &
+		sram_ldreq &
+		sasi_syreq2 &
+		sasi_wrreq2 &
+		sasi_rdreq2 &
+		sasi_bufbusy &
+		fdloading_ss &
+		fdc_indiskb &
+		proc_begin &
+		std_logic_vector(to_unsigned(emustate_t'pos(emustate),3));
 end rtl;
 	
 

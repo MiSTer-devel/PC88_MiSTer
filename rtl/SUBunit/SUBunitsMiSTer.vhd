@@ -1,5 +1,6 @@
 LIBRARY	IEEE;
 USE	IEEE.STD_LOGIC_1164.ALL;
+USE	IEEE.NUMERIC_STD.ALL;
 USE	IEEE.STD_LOGIC_UNSIGNED.ALL;
 use work.FDC_sectinfo.all;
 use work.FDC_timing.all;
@@ -43,6 +44,7 @@ port(
 	mist_mounted	:in std_logic_vector(3 downto 0);	--SRAM & HDD & FDD1 &FDD0
 	mist_readonly	:in std_logic_vector(3 downto 0);
 	mist_imgsize	:in std_logic_vector(63 downto 0);
+	mist_held		:in std_logic_vector(1 downto 0)	:="00";	-- as in diskemu_mister
 
 	mist_lba		:out std_logic_vector(31 downto 0);
 	mist_rd			:out std_logic_vector(3 downto 0);
@@ -85,7 +87,43 @@ port(
 	pclk			:in std_logic;
 	vclk			:in std_logic;
 	srstn			:in std_logic;
-	rstn			:in std_logic
+	rstn			:in std_logic;
+
+	-- Savestates. SS_HOLD freezes the sub CPU side; the CPU itself, IOf8r and INTC stop with CE_R and CE_F,
+	-- which the SDRAM controller stops while its HOLD is '1': the two must be the same signal.
+	-- SS_HOLD reaches registers on ramclk and on clk21m, so it changes only on an edge they share. The
+	-- DIRSets come only while it is '1', each on the clock of its part.
+	-- the sub CPU's 8255 (e8255's REG, DIRSet, DIR; HOLD while frozen)
+	SS_HOLD			:in std_logic	:='0';
+	SS_PPI_REG		:out std_logic_vector(60 downto 0);
+	SS_PPI_DIRSet	:in std_logic	:='0';
+	SS_PPI_DIR		:in std_logic_vector(60 downto 0)	:=(others=>'0');
+	-- the rest of the sub CPU side on ramclk: M1WAIT, the latches at F4h and F8h, the F8h read
+	-- detector and the interrupt acknowledge (M1WAIT 0, IOf4 1-9, IOf8 10-18, IOf8r 19-20, INTC 21),
+	-- and the FDC port's cclk side (FDP 22-67)
+	SS_RS_REG		:out std_logic_vector(67 downto 0);
+	SS_RS_DIRSet	:in std_logic	:='0';
+	SS_RS_DIR		:in std_logic_vector(67 downto 0)	:=(others=>'0');
+	-- the small parts on clk21m: SPIN0 (0-23), SPIN1 (24-47), FDCBUSY (48), MTS0 (49-76), MTS1 (77-104),
+	-- the half-ms tick of FDT (105-129), the synchronizers RV0s, RV1s, MON0Ss, MON1Ss (130-137) and
+	-- FECC (138-155), and the FDC port's fclk side (FDP 156-197)
+	SS_CS_REG		:out std_logic_vector(197 downto 0);
+	SS_CS_DIRSet	:in std_logic	:='0';
+	SS_CS_DIR		:in std_logic_vector(197 downto 0)	:=(others=>'0');
+	-- the FDC (FDCs and its parts, on clk21m; the layout is FDCs' REG)
+	SS_FD_REG		:out std_logic_vector(1955 downto 0);
+	SS_FD_DIRSet	:in std_logic	:='0';
+	SS_FD_DIR		:in std_logic_vector(1955 downto 0)	:=(others=>'0');
+	SS_FD_IDLE		:out std_logic;	-- no command executing, no drive seeking and nothing of a write left
+									-- for an image (FDCs' SSIDLE and diskemu_mister's SSWRIDLE)
+	-- the disk emulator (diskemu_mister and its parts, on clk21m; the layout is diskemu_mister's REG),
+	-- and whether it may be saved now (SSIDLE: no image being loaded or written back)
+	SS_DE_REG		:out std_logic_vector(4126 downto 0);
+	SS_DE_DIRSet	:in std_logic	:='0';
+	SS_DE_DIR		:in std_logic_vector(4126 downto 0)	:=(others=>'0');
+	SS_DE_IDLE		:out std_logic;
+	SS_DE_DK		:out std_logic_vector(7 downto 0);	-- the drives (diskemu_mister's SSDK)
+	SS_DE_SIG		:out std_logic_vector(31 downto 0)	-- the disks in them (diskemu_mister's SSSIG)
 );
 end SUBunitsMiSTer;
 
@@ -128,7 +166,11 @@ port(
 
 	clk		:in std_logic;
 	ce_f	:in std_logic;
-	rstn	:in std_logic
+	rstn	:in std_logic;
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(0 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(0 downto 0)	:=(others=>'0')
 );
 end component;
 
@@ -192,7 +234,11 @@ port(
 
 	clk		:in std_logic;
 	rstn	:in std_logic;
-	ce		:in std_logic := '1'
+	ce		:in std_logic := '1';
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(8 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(8 downto 0)	:=(others=>'0')
 );
 end component;
 
@@ -236,7 +282,10 @@ port(
 
 	clk		:in std_logic;
 	rstn	:in std_logic;
-	ce		:in std_logic := '1'
+	ce		:in std_logic := '1';
+	REG		:out std_logic_vector(1 downto 0);
+	DIRSet	:in std_logic := '0';
+	DIR		:in std_logic_vector(1 downto 0) := "00"
 );
 end component;
 
@@ -265,7 +314,12 @@ port(
 	
 	clk		:in std_logic;
 	rstn	:in std_logic;
-	ce		:in std_logic := '1'
+	ce		:in std_logic := '1';
+
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(60 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(60 downto 0)	:=(others=>'0')
 );
 end component;
 
@@ -282,7 +336,10 @@ port(
 	
 	cpuclk	:in std_logic;
 	rstn	:in std_logic;
-	ce		:in std_logic := '1'
+	ce		:in std_logic := '1';
+	REG		:out std_logic_vector(0 downto 0);
+	DIRSet	:in std_logic := '0';
+	DIR		:in std_logic_vector(0 downto 0) := "0"
 );
 end component;
 
@@ -314,7 +371,11 @@ port(
 	hmssft		:out std_logic;
 	
 	clk			:in std_logic;
-	rstn		:in std_logic
+	rstn		:in std_logic;
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(24 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(24 downto 0)	:=(others=>'0')
 );
 end component;
 
@@ -327,7 +388,8 @@ generic(
 	rdytout		:integer	:=800;
 	preseek		:std_logic	:='0';
 	sysclk		:integer	:=20;
-	oneclk		:boolean	:=false
+	oneclk		:boolean	:=false;
+	ndrive		:integer	:=4
 );
 port(
 	RDn		:in std_logic;
@@ -387,7 +449,12 @@ port(
 	fclk	:in std_logic;
 	rstn	:in std_logic;
 	sce		:in std_logic := '1';
-	rstns	:in std_logic
+	rstns	:in std_logic;
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(1955 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(1955 downto 0)	:=(others=>'0');
+	SSIDLE	:out std_logic
 );
 end component;
 
@@ -396,7 +463,11 @@ port(
 	d		:in std_logic;
 	q		:out std_logic;
 
-	clk		:in std_logic
+	clk		:in std_logic;
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(1 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(1 downto 0)	:="00"
 );
 end component;
 
@@ -427,7 +498,14 @@ port(
 	fINTEV	:in std_logic;
 
 	fclk	:in std_logic;
-	frstn	:in std_logic
+	frstn	:in std_logic;
+	HOLD	:in std_logic	:='0';
+	REGC	:out std_logic_vector(45 downto 0);
+	DIRSetC	:in std_logic	:='0';
+	DIRC	:in std_logic_vector(45 downto 0)	:=(others=>'0');
+	REGF	:out std_logic_vector(41 downto 0);
+	DIRSetF	:in std_logic	:='0';
+	DIRF	:in std_logic_vector(41 downto 0)	:=(others=>'0')
 );
 end component;
 
@@ -523,7 +601,11 @@ port(
 	SAVEON	:in std_logic;
 	
 	clk		:in std_logic;
-	rstn	:in std_logic
+	rstn	:in std_logic;
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(27 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(27 downto 0)	:=(others=>'0')
 );
 end component;
 
@@ -544,7 +626,8 @@ generic(
 	fclkfreq		:integer	:=30000;
 	sclkfreq		:integer	:=10000;
 	fdwait	:integer	:=10;
-	sramuse	:boolean	:=true
+	sramuse	:boolean	:=true;
+	sasiuse	:boolean	:=true
 );
 port(
 
@@ -613,6 +696,7 @@ port(
 	mist_mounted	:in std_logic_vector(3 downto 0);	--SRAM & HDD & FDD1 &FDD0
 	mist_readonly	:in std_logic_vector(3 downto 0);
 	mist_imgsize	:in std_logic_vector(63 downto 0);
+	mist_held		:in std_logic_vector(1 downto 0)	:="00";	-- as in diskemu_mister
 
 	mist_lba		:out std_logic_vector(31 downto 0);
 	mist_rd			:out std_logic_vector(3 downto 0);
@@ -626,12 +710,21 @@ port(
 	
 --common
 	initdone	:out std_logic;
-	fdloading	:out std_logic;
+	fdloading	:out std_logic;	-- an image is waiting to be loaded or being loaded
 	busy		:out std_logic;
 	fclk		:in std_logic;
 	sclk		:in std_logic;
 	rclk		:in std_logic;
-	rstn		:in std_logic
+	rstn		:in std_logic;
+
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(4127-1 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(4127-1 downto 0)	:=(others=>'0');
+	SSIDLE	:out std_logic;
+	SSWRIDLE	:out std_logic;
+	SSDK	:out std_logic_vector(7 downto 0);
+	SSSIG	:out std_logic_vector(31 downto 0)
 );
 end component;
 
@@ -659,7 +752,11 @@ port(
 	SDR_WAIT	:in std_logic;
 	
 	clk			:in std_logic;
-	rstn		:in std_logic
+	rstn		:in std_logic;
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(17 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(17 downto 0)	:=(others=>'0')
 );
 end component;
 
@@ -714,6 +811,7 @@ signal	FD_f0,FD_m0,FD_f1,FD_m1	:integer range 0 to (BR_300_D*sysclk*16+31250)/62
 signal	PPI_CSn		:std_logic;
 signal	PSEN		:std_logic;
 signal	FDC_BUSY	:std_logic;
+signal	FDCBUSYb	:std_logic;	-- FDCBUSY, read back by the save and restore
 signal	MONEN		:std_logic;
 -- signal	FDDEN		:std_logic;
 signal	EN1,EN0		:std_logic;
@@ -752,6 +850,7 @@ signal	fec_rambusy	:std_logic;
 signal	fde_ramwr	:std_logic;
 signal	fde_cpyen	:std_logic;
 
+signal	fd_idle,de_wridle	:std_logic;	-- SS_FD_IDLE: the FDC's part and the disk emulator's
 begin
 
 	CPUrstn<=rstn and EMUINITDONEb;
@@ -790,12 +889,12 @@ begin
         CE_R        =>CE_R,
         CE_F        =>CE_F
 	);
-
 	-- A FH's sub CPU takes one wait state in every opcode fetch. An MA's does not,
 	-- so the wait is left out with the OnBoard sound board (MAMODE).
 	M1_other<=RAMWAIT or not FDC_WAITn;
 	M1_en<=not MAMODE;
-	M1W		:M1WAIT port map(M1n,MREQn,M1_other,M1_en,M1_WAITn,ramclk,CE_F,CPUrstnr);
+	M1W		:M1WAIT port map(M1n,MREQn,M1_other,M1_en,M1_WAITn,ramclk,CE_F,CPUrstnr,
+		SS_HOLD,SS_RS_REG(0 downto 0),SS_RS_DIRSet,SS_RS_DIR(0 downto 0));
 
 	mmap	:mmapsub generic map(awidth) port map(
 		CPU_ADR		=>ADR,
@@ -823,13 +922,16 @@ begin
 	RAMRD<=RAMCE and not RDn;
 	
 --	IO12	:IO_RWS generic map(x"12") port map(ADR(7 downto 0),IORQn,RDn,WRn,CPUDAT,IDAT_IO12,IO12_OE,monout(7),monout(6),monout(5),monout(4),monout(3),monout(2),monout(1),monout(0),CPUCLK,CPUrstn);
-	IOf4	:IO_WRS generic map(x"f4") port map(ADR(7 downto 0),IORQn,WRn,CPUDAT_W,open,open,open,open,TD1,TD0,RV1,RV0,ramclk,CPUrstnr,CE_R);
+	IOf4	:IO_WRS generic map(x"f4") port map(ADR(7 downto 0),IORQn,WRn,CPUDAT_W,open,open,open,open,TD1,TD0,RV1,RV0,ramclk,CPUrstnr,CE_R,
+		SS_HOLD,SS_RS_REG(9 downto 1),SS_RS_DIRSet,SS_RS_DIR(9 downto 1));
 	--The FDC and the disk emulation set the bit length from the density bits on clk21m.
 	--Bring each bit over on its own, so a change can't reach some of their registers a clock early.
-	RV0s	:cdc_sync2 port map(RV0,RV0f,clk21m);
-	RV1s	:cdc_sync2 port map(RV1,RV1f,clk21m);
-	IOf8	:IO_WRS generic map(x"f8") port map(ADR(7 downto 0),IORQn,WRn,CPUDAT_W,open,open,open,open,PSEN,open,MON1S,MON0S,ramclk,CPUrstnr,CE_R);
-	IOf8r	:IO_DETAC generic map(x"f8") port map(ADR(7 downto 0),IORQn,RDn,TC,ramclk,CPUrstnr,CE_R);
+	RV0s	:cdc_sync2 port map(RV0,RV0f,clk21m,SS_HOLD,SS_CS_REG(131 downto 130),SS_CS_DIRSet,SS_CS_DIR(131 downto 130));
+	RV1s	:cdc_sync2 port map(RV1,RV1f,clk21m,SS_HOLD,SS_CS_REG(133 downto 132),SS_CS_DIRSet,SS_CS_DIR(133 downto 132));
+	IOf8	:IO_WRS generic map(x"f8") port map(ADR(7 downto 0),IORQn,WRn,CPUDAT_W,open,open,open,open,PSEN,open,MON1S,MON0S,ramclk,CPUrstnr,CE_R,
+		SS_HOLD,SS_RS_REG(18 downto 10),SS_RS_DIRSet,SS_RS_DIR(18 downto 10));
+	IOf8r	:IO_DETAC generic map(x"f8") port map(ADR(7 downto 0),IORQn,RDn,TC,ramclk,CPUrstnr,CE_R,
+		SS_RS_REG(20 downto 19),SS_RS_DIRSet,SS_RS_DIR(20 downto 19));
 	
 	TDSEL<=TD0 when FD_USEL="00" else TD1 when FD_USEL="01" else '0';
 	RVSEL<=RV0f when FD_USEL="00" else RV1f when FD_USEL="01" else '0';
@@ -861,10 +963,16 @@ begin
 		
 		clk		=>ramclk,
 		rstn	=>CPUrstnr,
-		ce		=>CE_R
+		ce		=>CE_R,
+
+		HOLD	=>SS_HOLD,
+		REG		=>SS_PPI_REG,
+		DIRSet	=>SS_PPI_DIRSet,
+		DIR		=>SS_PPI_DIR
 	);
 	
-	INTC	:INTSUB port map(IORQn,MREQn,RDn,WRn,M1n,IDAT_INT,INT_OE,ramclk,CPUrstnr,CE_R);
+	INTC	:INTSUB port map(IORQn,MREQn,RDn,WRn,M1n,IDAT_INT,INT_OE,ramclk,CPUrstnr,CE_R,
+		SS_RS_REG(21 downto 21),SS_RS_DIRSet,SS_RS_DIR(21 downto 21));
 	
 	FDT	:FDtiming generic map(sysclk) port map(
 		drv0sel		=>'0',
@@ -890,7 +998,11 @@ begin
 		hmssft		=>FD_hmssft,
 		
 		clk			=>clk21m,
-		rstn		=>CPUrstn
+		rstn		=>CPUrstn,
+		HOLD		=>SS_HOLD,
+		REG			=>SS_CS_REG(129 downto 105),
+		DIRSet		=>SS_CS_DIRSet,
+		DIR			=>SS_CS_DIR(129 downto 105)
 	);
 	
 	--The FDC runs on clk21m only; fdcport carries the CPU's accesses over.
@@ -920,7 +1032,15 @@ begin
 		fINTEV	=>fFDC_INTEV,
 
 		fclk	=>clk21m,
-		frstn	=>CPUrstn
+		frstn	=>CPUrstn,
+
+		HOLD	=>SS_HOLD,
+		REGC	=>SS_RS_REG(67 downto 22),
+		DIRSetC	=>SS_RS_DIRSet,
+		DIRC	=>SS_RS_DIR(67 downto 22),
+		REGF	=>SS_CS_REG(197 downto 156),
+		DIRSetF	=>SS_CS_DIRSet,
+		DIRF	=>SS_CS_DIR(197 downto 156)
 	);
 
 	FD	:FDCs generic map(
@@ -929,7 +1049,8 @@ begin
 	maxfwidth	=>(BR_300_D*sysclk*16+31250)/62500,
 	fracin		=>true,
 	sysclk		=>sysclk/1000,
-	oneclk		=>true
+	oneclk		=>true,
+	ndrive		=>2			-- readyv is "1100" below: drives 2 and 3 are never ready
 )
 port map(
 	RDn		=>fFDC_RDn,
@@ -986,15 +1107,18 @@ port map(
 	fclk	=>clk21m,
 	rstn	=>CPUrstn,
 	sce		=>'1',
-	rstns	=>CPUrstn
-);
+	rstns	=>CPUrstn,
+		HOLD=>SS_HOLD,REG=>SS_FD_REG,DIRSet=>SS_FD_DIRSet,DIR=>SS_FD_DIR,SSIDLE=>fd_idle
+	);
+	SS_FD_IDLE<=fd_idle and de_wridle;
 	FDC_READY<=		FD_USEL(1);
 
 	DSKE	:diskemu_mister generic map(
 		fclkfreq		=>sysclk,
 		sclkfreq		=>sysclk,
 		fdwait	=>20,
-		sramuse	=>false
+		sramuse	=>false,
+		sasiuse	=>false
 	)port map(
 	--SASI
 		sasi_din		=>(others=>'0'),
@@ -1063,6 +1187,7 @@ port map(
 		mist_mounted	=>mist_mounted,
 		mist_readonly	=>mist_readonly,
 		mist_imgsize	=>mist_imgsize,
+		mist_held		=>mist_held,
 
 		mist_lba			=>mist_lba,
 		mist_rd			=>mist_rd,
@@ -1081,7 +1206,16 @@ port map(
 		fclk		=>clk21m,
 		sclk		=>clk21m,
 		rclk		=>ramclk,
-		rstn		=>srstn
+		rstn		=>srstn,
+
+		HOLD		=>SS_HOLD,
+		REG			=>SS_DE_REG,
+		DIRSet		=>SS_DE_DIRSet,
+		DIR			=>SS_DE_DIR,
+		SSIDLE		=>SS_DE_IDLE,
+		SSWRIDLE	=>de_wridle,
+		SSDK		=>SS_DE_DK,
+		SSSIG		=>SS_DE_SIG
 	);
 	EMUINITDONE<=EMUINITDONEb;
 	FDE_WR<=fde_ramwr;
@@ -1107,7 +1241,11 @@ port map(
 		SDR_WAIT	=>FEC_RAMWAIT,
 		
 		clk			=>clk21m,
-		rstn		=>srstn
+		rstn		=>srstn,
+		HOLD		=>SS_HOLD,
+		REG			=>SS_CS_REG(155 downto 138),
+		DIRSet		=>SS_CS_DIRSet,
+		DIR			=>SS_CS_DIR(155 downto 138)
 	);
 	
 	CHK	:intchk generic map(500*sysclk,1*sysclk)port map(MONEN,clk21m,CPUrstn);
@@ -1120,8 +1258,8 @@ port map(
 	EN1<='1' when FDC_BUSY='1' and FD_USEL="01" else '0';
 
 	--MTsave looks for the rising edge of the motor bits, so bring them to clk21m first.
-	MON0Ss	:cdc_sync2 port map(MON0S,MON0Sf,clk21m);
-	MON1Ss	:cdc_sync2 port map(MON1S,MON1Sf,clk21m);
+	MON0Ss	:cdc_sync2 port map(MON0S,MON0Sf,clk21m,SS_HOLD,SS_CS_REG(135 downto 134),SS_CS_DIRSet,SS_CS_DIR(135 downto 134));
+	MON1Ss	:cdc_sync2 port map(MON1S,MON1Sf,clk21m,SS_HOLD,SS_CS_REG(137 downto 136),SS_CS_DIRSet,SS_CS_DIR(137 downto 136));
 	--TS is the drive's READY line: a disk is in and its motor is up to speed. Use the motor bit
 	--the CPU wrote to F8h, not MTsave's output, which can stop the motor while the ROM thinks it
 	--runs. On a PC-8801MA, READY rises about 0.47 s after the motor starts and drops at once
@@ -1131,6 +1269,10 @@ port map(
 			SPIN0<=SPINUP;
 			SPIN1<=SPINUP;
 		elsif(clk21m' event and clk21m='1')then
+		 if(SS_CS_DIRSet='1')then
+			if(to_integer(unsigned(SS_CS_DIR(23 downto 0)))>SPINUP)then SPIN0<=SPINUP; else SPIN0<=to_integer(unsigned(SS_CS_DIR(23 downto 0))); end if;
+			if(to_integer(unsigned(SS_CS_DIR(47 downto 24)))>SPINUP)then SPIN1<=SPINUP; else SPIN1<=to_integer(unsigned(SS_CS_DIR(47 downto 24))); end if;
+		 elsif(SS_HOLD='0')then
 			if(MON0Sf='0')then
 				SPIN0<=SPINUP;
 			elsif(SPIN0>0)then
@@ -1141,16 +1283,27 @@ port map(
 			elsif(SPIN1>0)then
 				SPIN1<=SPIN1-1;
 			end if;
+		 end if;
 		end if;
 	end process;
+	SS_CS_REG(23 downto 0)<=std_logic_vector(to_unsigned(SPIN0,24));
+	SS_CS_REG(47 downto 24)<=std_logic_vector(to_unsigned(SPIN1,24));
+	SS_CS_REG(48)<=FDCBUSYb;
+	FDCBUSY<=FDCBUSYb;
 	FDC_TS(0)<=FDC_INDISK(0) when MON0Sf='1' and SPIN0=0 else '0';
 	FDC_TS(1)<=FDC_INDISK(1) when MON1Sf='1' and SPIN1=0 else '0';
-	MTS0 :MTsave generic map(sysclk,4000) port map(MON0Sf,EN0,'1',MON0,MTSAVEON,clk21m,rstn);
-	MTS1 :MTsave generic map(sysclk,4000) port map(MON1Sf,EN1,'1',MON1,MTSAVEON,clk21m,rstn);
+	MTS0 :MTsave generic map(sysclk,4000) port map(MON0Sf,EN0,'1',MON0,MTSAVEON,clk21m,rstn,
+		SS_HOLD,SS_CS_REG(76 downto 49),SS_CS_DIRSet,SS_CS_DIR(76 downto 49));
+	MTS1 :MTsave generic map(sysclk,4000) port map(MON1Sf,EN1,'1',MON1,MTSAVEON,clk21m,rstn,
+		SS_HOLD,SS_CS_REG(104 downto 77),SS_CS_DIRSet,SS_CS_DIR(104 downto 77));
 
 	process(clk21m)begin
 		if(clk21m' event and clk21m='1')then
-			FDCBUSY<=FDC_BUSY;
+			if(SS_CS_DIRSet='1')then
+				FDCBUSYb<=SS_CS_DIR(48);
+			elsif(SS_HOLD='0')then
+				FDCBUSYb<=FDC_BUSY;
+			end if;
 		end if;
 	end process;
 

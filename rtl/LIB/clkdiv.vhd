@@ -13,7 +13,14 @@ port(
 	cout	:out std_logic;
 	
 	clk		:in std_logic;
-	rstn	:in std_logic
+	rstn	:in std_logic;
+
+	--Save and restore: while HOLD is '1' the registers keep their value; REG is
+	--log & count, and DIRSet loads DIR back.
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(dwidth downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(dwidth downto 0)	:=(others=>'0')
 );
 end clkdiv;
 
@@ -33,15 +40,21 @@ begin
 			log<='0';
 			count<=(others=>'0');
 		elsif(clk' event and clk='1')then
-			if(count=allzero)then
-				count<=div;
-				log<=not log;
-			else
-				count<=count-dec;
+			if(DIRSet='1')then
+				count<=DIR(dwidth-1 downto 0);
+				log<=DIR(dwidth);
+			elsif(HOLD='0')then
+				if(count=allzero)then
+					count<=div;
+					log<=not log;
+				else
+					count<=count-dec;
+				end if;
 			end if;
 		end if;
 	end process;
 
 	cout<=log;
+	REG<=log & count;
 
 end rtl;
