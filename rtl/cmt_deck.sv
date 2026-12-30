@@ -41,7 +41,10 @@ module cmt_deck (
 	output       play_run,      // file playback runs
 	output       tape_run,      // tape input runs
 	output       rec_run,       // recording is captured
-	output reg   rec_active     // a recording session is open (used to detect its end)
+	output reg   rec_active,    // a recording session is open (used to detect its end)
+	// HOLD is 1 while the machine is saved or loaded: every register keeps its value, so the
+	// tape pauses and goes on afterwards. The tape itself is not in the save.
+	input             HOLD
 );
 
 // Playback and recording are exclusive, so file playback does not drive the 8251's RxD
@@ -59,8 +62,10 @@ assign tape_run = !rec_enable && cmt_sel && mton;
 // rec_enable drops. It does not close on motor off: the BIOS stops the motor
 // between blocks.
 always @(posedge clk) begin
+	if (!HOLD) begin
 	if (!rst_n) rec_active <= 1'b0;
 	else if (!rec_enable) rec_active <= 1'b0;
 	else if (want_rec && mton) rec_active <= 1'b1;
+	end
 end
 endmodule

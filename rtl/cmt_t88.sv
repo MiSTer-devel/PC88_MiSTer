@@ -55,7 +55,10 @@ module cmt_t88 #(
 	output reg        carrier,      // high only while a MARK is playing
 	output reg        space,        // high only while a SPACE is playing
 	output reg        done,         // END has been reached
-	output reg        bad_tag       // a broken or truncated image
+	output reg        bad_tag,      // a broken or truncated image
+	// HOLD is 1 while the machine is saved or loaded: every register keeps its value, so the
+	// tape pauses and goes on afterwards. The tape itself is not in the save.
+	input             HOLD
 );
 
 localparam S_HDR   = 4'd0,  S_TAG   = 4'd1,  S_LEN  = 4'd2,  S_DISP = 4'd3,
@@ -75,6 +78,7 @@ reg [15:0] dlen = 0;
 wire take = fbyte_valid && fbyte_ack;
 
 always @(posedge clk) begin
+	if (!HOLD) begin
 	fbyte_ack   <= 1'b0;
 	if (!rst_n || start) begin
 		st <= S_HDR; cnt <= 24; sub <= 0; done <= 0; bad_tag <= 0;
@@ -190,6 +194,7 @@ always @(posedge clk) begin
 		S_BAD:  obyte_valid <= 1'b0;
 		default: st <= S_BAD;
 		endcase
+	end
 	end
 end
 endmodule

@@ -364,7 +364,8 @@ cmt_demod #(.CLK_HZ(CLK_SYS_HZ)) tape_demod
 	.level(tape_level),
 	.rxd(tape_rxd),
 	.tone_mark(tape_mark),
-	.tone_space(tape_space)
+	.tone_space(tape_space),
+	.HOLD(1'b0)
 );
 
 // Tape image playback (SD slot 4 -> 8251 RxD) and recording (8251 TxD -> SD slot 4).
@@ -416,7 +417,8 @@ cmt_deck cmt_deck_i
 	.play_run(cmt_play_run),
 	.tape_run(),
 	.rec_run(cmt_rec_run),
-	.rec_active(cmt_rec_active)
+	.rec_active(cmt_rec_active),
+	.HOLD(1'b0)
 );
 
 // The serializer finishes the byte it is sending after the motor stops, and the capture
@@ -531,7 +533,8 @@ cmt_arb cmt_arb_i
 	.host_ack(sd_ack),
 
 	.own_disk(own_disk),
-	.own_tape(own_tape)
+	.own_tape(own_tape),
+	.HOLD(1'b0)
 );
 
 wire [31:0] cmt_play_lba;
@@ -571,7 +574,8 @@ cmt_play #(.TICK_CLK(CMT_SYSCLK_HZ/4800)) cmt_play_i
 	.space(cmt_space),
 	.t88_done(),
 	.t88_bad_tag(),
-	.t88_speed_1200(cmt_t88_speed1200)
+	.t88_speed_1200(cmt_t88_speed1200),
+	.HOLD(1'b0)
 );
 
 // Recording: the 8251's transmit line is captured byte by byte and written to the mounted
@@ -616,7 +620,8 @@ cmt_rec #(.TICK_CLK(CMT_SYSCLK_HZ/4800), .FLUSH_CLK(CMT_SYSCLK_HZ)) cmt_rec_i
 	.sd_buff_din(cmt_buff_din),
 
 	.ev_req(cmt_ev_req),
-	.ev_code(cmt_ev_code)
+	.ev_code(cmt_ev_code),
+	.HOLD(1'b0)
 );
 
 // INFO_BASE is the position of the first tape line in the "I," list of CONF_STR.
@@ -627,7 +632,8 @@ cmt_ev #(.INFO_BASE(8'd1)) cmt_ev_i
 	.ev_req(cmt_ev_req),
 	.ev_code(cmt_ev_code),
 	.info_req(cmt_info_req),
-	.info(cmt_info)
+	.info(cmt_info),
+	.HOLD(1'b0)
 );
 
 PC88MiSTer PC88_top

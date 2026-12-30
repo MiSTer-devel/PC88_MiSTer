@@ -34,6 +34,11 @@ port(
 	RDAT	:out std_logic_vector(7 downto 0);
 	OE		:out std_logic;
 	WAITn	:out std_logic;
+	--For a savestate: it is taken and loaded only while both are '0'. No access is under
+	--way then, and the next one sets everything kept here before it is used, so nothing
+	--here is saved.
+	PBUSY	:out std_logic;	--an access is being served (the devices may still get its strobe)
+	PACC	:out std_logic;	--the CPU is accessing the port
 	FMSEL	:in std_logic	:='0';	--the access is to the sound chips
 	SB2C	:in std_logic	:='0';	--Sound Board II setting: 0 expansion, 1 onboard (steady while IORQn is low)
 
@@ -82,6 +87,8 @@ port(
 	waitn	:out std_logic;
 	taken	:out std_logic;
 	hadr	:out std_logic_vector(AW-1 downto 0);
+	pbusy	:out std_logic;
+	pacc	:out std_logic;
 
 	cclk	:in std_logic;
 	ce		:in std_logic	:='1';
@@ -141,6 +148,8 @@ begin
 		waitn	=>WAITn,
 		taken	=>open,
 		hadr	=>open,
+		pbusy	=>PBUSY,
+		pacc	=>PACC,
 
 		cclk	=>cclk,
 		crstn	=>crstn,

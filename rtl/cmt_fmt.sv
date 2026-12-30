@@ -38,7 +38,11 @@ module cmt_fmt (
 	input             sd_buff_wr,
 
 	// high for .t88, which goes to the parser; low means .cmt, the raw byte stream
-	output reg        is_t88
+	output reg        is_t88,
+	// HOLD is 1 while the machine is saved or loaded: every register keeps its value, so the
+	// tape pauses and goes on afterwards. The tape itself is not in the save. HOLD goes up only
+	// with no SD transfer under way, and a mount that comes meanwhile is given after it.
+	input             HOLD
 );
 
 // The first eight bytes of the magic, earlier bytes in the high half.
@@ -53,6 +57,7 @@ reg        arm  = 0;      // open only over the first eight bytes after a mount
 wire [63:0] head_now = {head[55:0], sd_buff_dout};
 
 always @(posedge clk) begin
+	if (!HOLD) begin
 	if (!rst_n) begin
 		is_t88 <= 1'b0; arm <= 1'b0; head <= 64'd0;
 	end else if (mounted) begin
@@ -65,6 +70,7 @@ always @(posedge clk) begin
 			       || (head_now == MAGIC_8001)
 			       || (head_now == MAGIC_T88F);
 		end
+	end
 	end
 end
 endmodule

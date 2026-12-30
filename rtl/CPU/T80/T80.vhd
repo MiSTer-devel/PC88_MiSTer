@@ -121,10 +121,19 @@ entity T80 is
 		Stop       : out std_logic;
 		R800_mode  : in  std_logic := '0';
 		out0       : in  std_logic := '0';  -- 0 => OUT(C),0, 1 => OUT(C),255
-		REG        : out std_logic_vector(211 downto 0); -- IFF2, IFF1, IM, IY, HL', DE', BC', IX, HL, DE, BC, PC, SP, R, I, F', A', F, A
+		REG        : out std_logic_vector(83 downto 0); -- IFF2, IFF1, IM, PC, SP, R, I, F', A', F, A
 
 		DIRSet     : in  std_logic := '0';
-		DIR        : in  std_logic_vector(211 downto 0) := (others => '0'); -- IFF2, IFF1, IM, IY, HL', DE', BC', IX, HL, DE, BC, PC, SP, R, I, F', A', F, A
+		DIR        : in  std_logic_vector(83 downto 0) := (others => '0'); -- IFF2, IFF1, IM, PC, SP, R, I, F', A', F, A
+		-- The register file is saved and restored through its own ports, not REG and DIR, while
+		-- CEN is '0' (the CPU held): RFRD puts pair RFA on RFDO (read port C), RFWE writes RFDI
+		-- into pair RFA (the write port). Pair n is the n-th entry as stored (H in 15 downto 8):
+		-- 0 to 2 and 4 to 6 the two sets of BC, DE, HL (Alternate tells which is in use), 3 IX, 7 IY.
+		RFA        : in  std_logic_vector(2 downto 0) := "000";
+		RFRD       : in  std_logic := '0';
+		RFWE       : in  std_logic := '0';
+		RFDI       : in  std_logic_vector(15 downto 0) := (others => '0');
+		RFDO       : out std_logic_vector(15 downto 0);
 		-- The rest of the state, to resume at the first T of an M1 (see REGX below).
 		-- When DIRXSet is '1' together with DIRSet, DIRSet also loads DIRX and
 		-- puts the CPU at that T. DIRX(89 downto 82) is DO (read it from DO).
@@ -275,15 +284,14 @@ architecture rtl of T80 is
 	signal Halt                 : std_logic;
 	signal XYbit_undoc          : std_logic;
 	signal No_PC                : std_logic;
-	signal DOR                  : std_logic_vector(127 downto 0);
-	signal DIR_Regs             : std_logic_vector(127 downto 0);
+	signal Regs_CEN, Regs_WEH, Regs_WEL : std_logic;
+	signal Regs_AddrA, Regs_AddrC : std_logic_vector(2 downto 0);
+	signal Regs_DIH, Regs_DIL   : std_logic_vector(7 downto 0);
 	signal OldNMI_n             : std_logic;
 
 begin
 
-	REG <= IntE_FF2 & IntE_FF1 & IStatus & DOR & std_logic_vector(PC) & std_logic_vector(SP) & std_logic_vector(R) & I & Fp & Ap & F & ACC when Alternate = '0'
-			 else IntE_FF2 & IntE_FF1 & IStatus & DOR(127 downto 112) & DOR(47 downto 0) & DOR(63 downto 48) & DOR(111 downto 64) &
-						std_logic_vector(PC) & std_logic_vector(SP) & std_logic_vector(R) & I & Fp & Ap & F & ACC;
+	REG <= IntE_FF2 & IntE_FF1 & IStatus & std_logic_vector(PC) & std_logic_vector(SP) & std_logic_vector(R) & I & Fp & Ap & F & ACC;
 
 	-- What an instruction leaves for the next one: the write back of its
 	-- result in the first T of the next M1 (Read_To_Reg_r to RegAddrA_r and
@@ -296,10 +304,6 @@ begin
 	REGX <= IncDecZ & RegAddrA_r & BusB & BusA & PreserveC_r & Z16_r & Arith16_r & ALU_Op_r & Save_ALU_r &
 			Read_To_Reg_r & Alternate & OldNMI_n & NMI_s & NMICycle & Halt_FF & F_last & Q_reg &
 			XY_State & ISet & IR & WZ;
-
-	-- REG shows the register file with the alternate set swapped in, so swap it back
-	DIR_Regs <= DIR(207 downto 80) when DIRXSet = '0' or DIRX(48) = '0' else
-			DIR(207 downto 192) & DIR(127 downto 80) & DIR(143 downto 128) & DIR(191 downto 144);
 
 	mcode : T80_MCode
 		generic map(
@@ -476,7 +480,7 @@ begin
 				SP  <= unsigned(DIR(63 downto 48));
 				PC  <= unsigned(DIR(79 downto 64));
 				A <= DIR(79 downto 64);
-				IStatus <= DIR(209 downto 208);
+				IStatus <= DIR(81 downto 80);
 
 				if DIRXSet = '1' then
 					WZ <= DIRX(15 downto 0);
@@ -1198,26 +1202,34 @@ begin
 		end if;
 	end process;
 
+	-- The savestate port of the register file (RFA, RFRD, RFWE, RFDI, RFDO): given only while
+	-- CEN is '0', when no register of the CPU takes RegBusA or RegBusC
+	Regs_CEN <= ClkEn or RFWE;
+	Regs_WEH <= RegWEH or RFWE;
+	Regs_WEL <= RegWEL or RFWE;
+	Regs_AddrA <= RFA when RFWE = '1' else RegAddrA;
+	Regs_DIH <= RFDI(15 downto 8) when RFWE = '1' else RegDIH;
+	Regs_DIL <= RFDI(7 downto 0) when RFWE = '1' else RegDIL;
+	Regs_AddrC <= RFA when RFRD = '1' else RegAddrC;
+	RFDO <= RegBusC;
+
 	Regs : T80_Reg
 		port map(
 			Clk => CLK_n,
-			CEN => ClkEn,
-			WEH => RegWEH,
-			WEL => RegWEL,
-			AddrA => RegAddrA,
+			CEN => Regs_CEN,
+			WEH => Regs_WEH,
+			WEL => Regs_WEL,
+			AddrA => Regs_AddrA,
 			AddrB => RegAddrB,
-			AddrC => RegAddrC,
-			DIH => RegDIH,
-			DIL => RegDIL,
+			AddrC => Regs_AddrC,
+			DIH => Regs_DIH,
+			DIL => Regs_DIL,
 			DOAH => RegBusA(15 downto 8),
 			DOAL => RegBusA(7 downto 0),
 			DOBH => RegBusB(15 downto 8),
 			DOBL => RegBusB(7 downto 0),
 			DOCH => RegBusC(15 downto 8),
-			DOCL => RegBusC(7 downto 0),
-			DOR  => DOR,
-			DIRSet => DIRSet,
-			DIR  => DIR_Regs);
+			DOCL => RegBusC(7 downto 0));
 
 ---------------------------------------------------------------------------
 --
@@ -1348,8 +1360,8 @@ begin
 			NMI_s <= '0';
 		elsif rising_edge(CLK_n) then
 			if DIRSet = '1' then
-				IntE_FF2 <= DIR(211);
-				IntE_FF1 <= DIR(210);
+				IntE_FF2 <= DIR(83);
+				IntE_FF1 <= DIR(82);
 
 				if DIRXSet = '1' then
 					-- the first T of an M1, as right after T_Res

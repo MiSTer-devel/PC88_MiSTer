@@ -107,9 +107,14 @@ package T80_Pack is
 		Stop            : out std_logic;
 		R800_mode       : in  std_logic := '0';
 		out0            : in  std_logic := '0';  -- 0 => OUT(C),0, 1 => OUT(C),255
-		REG             : out std_logic_vector(211 downto 0); -- IFF2, IFF1, IM, IY, HL', DE', BC', IX, HL, DE, BC, PC, SP, R, I, F', A', F, A
+		REG             : out std_logic_vector(83 downto 0); -- IFF2, IFF1, IM, PC, SP, R, I, F', A', F, A
 		DIRSet          : in  std_logic := '0';
-		DIR             : in  std_logic_vector(211 downto 0) := (others => '0'); -- IFF2, IFF1, IM, IY, HL', DE', BC', IX, HL, DE, BC, PC, SP, R, I, F', A', F, A
+		DIR             : in  std_logic_vector(83 downto 0) := (others => '0'); -- IFF2, IFF1, IM, PC, SP, R, I, F', A', F, A
+		RFA             : in  std_logic_vector(2 downto 0) := "000";
+		RFRD            : in  std_logic := '0';
+		RFWE            : in  std_logic := '0';
+		RFDI            : in  std_logic_vector(15 downto 0) := (others => '0');
+		RFDO            : out std_logic_vector(15 downto 0);
 		DIRXSet         : in  std_logic := '0';
 		REGX            : out std_logic_vector(81 downto 0);
 		DIRX            : in  std_logic_vector(89 downto 0) := (others => '0')
@@ -132,10 +137,7 @@ package T80_Pack is
 		DOBH            : out std_logic_vector(7 downto 0);
 		DOBL            : out std_logic_vector(7 downto 0);
 		DOCH            : out std_logic_vector(7 downto 0);
-		DOCL            : out std_logic_vector(7 downto 0);
-		DOR             : out std_logic_vector(127 downto 0);
-		DIRSet          : in  std_logic;
-		DIR             : in  std_logic_vector(127 downto 0)
+		DOCL            : out std_logic_vector(7 downto 0)
 	);
 	end component;
 

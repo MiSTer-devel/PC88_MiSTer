@@ -48,7 +48,10 @@ module cmt_serial (
 	output reg        txd = 1'b1,
 
 	// high while a frame is on the line, including the last stop bit
-	output            busy
+	output            busy,
+	// HOLD is 1 while the machine is saved or loaded: every register keeps its value, so the
+	// tape pauses and goes on afterwards. The tape itself is not in the save.
+	input             HOLD
 );
 
 localparam S_IDLE = 2'd0, S_START = 2'd1, S_DATA = 2'd2, S_TAIL = 2'd3;
@@ -68,6 +71,7 @@ wire [2:0] stop_n = (stop_bits == 2'd0) ? 3'd1 : {1'b0, stop_bits};
 wire tick = (cnt == 0);
 
 always @(posedge clk) begin
+	if (!HOLD) begin
 	din_ack <= 1'b0;
 	if (!rst_n) begin
 		state <= S_IDLE; txd <= 1'b1; cnt <= 0; idx <= 0; tail <= 0; stop_hold <= 1'b0;
@@ -124,6 +128,7 @@ always @(posedge clk) begin
 			end
 			endcase
 		end
+	end
 	end
 end
 

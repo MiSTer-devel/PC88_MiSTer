@@ -46,7 +46,10 @@ module cmt_capture (
 	// high while a frame is being captured. Mirrors cmt_serial's busy, so the top level
 	// keeps the USART on the tape rate until the frame is through (e.g. when the motor
 	// stops while recording) instead of falling back to the RS-232C rate mid-byte.
-	output            busy
+	output            busy,
+	// HOLD is 1 while the machine is saved or loaded: every register keeps its value, so the
+	// tape pauses and goes on afterwards. The tape itself is not in the save.
+	input             HOLD
 );
 
 localparam S_IDLE = 2'd0, S_START = 2'd1, S_DATA = 2'd2, S_STOP = 2'd3;
@@ -60,13 +63,14 @@ reg        r1 = 1'b1, r2 = 1'b1;
 
 // The 8251 runs on clk21m, which the top level ties to clk_sys, so rxd is already in this
 // clock domain. The two-stage register is harmless and kept anyway.
-always @(posedge clk) begin r1 <= rxd; r2 <= r1; end
+always @(posedge clk) if (!HOLD) begin r1 <= rxd; r2 <= r1; end
 
 // Busy from the falling edge, before the start bit is confirmed. Noise can raise it for a
 // moment, which errs on the safe side.
 assign busy = (state != S_IDLE);
 
 always @(posedge clk) begin
+	if (!HOLD) begin
 	dout_valid <= 1'b0;
 	if (!rst_n) begin
 		state <= S_IDLE; cnt <= 0; idx <= 0; frame_err <= 0; parity_err <= 0;
@@ -126,6 +130,7 @@ always @(posedge clk) begin
 			end else cnt <= cnt - 1'd1;
 		end
 		endcase
+	end
 	end
 end
 endmodule

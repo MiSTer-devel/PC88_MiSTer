@@ -52,7 +52,11 @@ module cmt_file (
 	output reg        no_file,       // nothing is mounted
 
 	// one clock when a mount or a rewind takes effect; format detection restarts on it
-	output reg        mnt_apply
+	output reg        mnt_apply,
+	// HOLD is 1 while the machine is saved or loaded: every register keeps its value, so the
+	// tape pauses and goes on afterwards. The tape itself is not in the save. HOLD goes up only
+	// with no SD transfer under way, and a mount that comes meanwhile is given after it.
+	input             HOLD
 );
 
 localparam S_IDLE = 3'd0, S_REQ = 3'd1, S_WAIT = 3'd2, S_SERVE = 3'd3, S_EOF = 3'd4;
@@ -76,9 +80,10 @@ assign dout = blkbuf[rptr];
 assign sd_lba = blk;   // blk does not change while sd_rd or sd_ack is high (but by a reset)
 
 // Block data is taken while this side's read is open; the write pulses can lag sd_ack.
-always @(posedge clk) if (sd_buff_wr && state == S_WAIT) blkbuf[sd_buff_addr] <= sd_buff_dout;
+always @(posedge clk) if (!HOLD && sd_buff_wr && state == S_WAIT) blkbuf[sd_buff_addr] <= sd_buff_dout;
 
 always @(posedge clk) begin
+	if (!HOLD) begin
 	mnt_apply <= 1'b0;              // one clock, only where a mount is applied below
 	if (!rst_n) begin
 		state <= S_IDLE; sd_rd <= 0; dout_valid <= 0; eof <= 0; blk <= 0; rptr <= 0;
@@ -160,6 +165,7 @@ always @(posedge clk) begin
 		end
 		default: state <= S_IDLE;
 		endcase
+	end
 	end
 end
 endmodule

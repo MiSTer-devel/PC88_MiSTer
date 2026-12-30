@@ -1,5 +1,6 @@
 LIBRARY	IEEE,WORK;
 	USE	IEEE.STD_LOGIC_1164.ALL;
+	USE	IEEE.STD_LOGIC_ARITH.ALL;
 	USE	IEEE.STD_LOGIC_UNSIGNED.ALL;
 	USE	WORK.addressmap_pkg.ALL;
 
@@ -71,7 +72,16 @@ port(
 
 	clk			:in std_logic;
 	rstn		:in std_logic;
-	ce			:in std_logic := '1'
+	ce			:in std_logic := '1';
+	--Save and restore: while HOLD is '1' every register keeps its value, REG shows
+	--them all (IEROMn, TXWADR, G_RAMSELb, GVAM, extre, extwe, extsel(3:0), lWRn, extsel(7:4),
+	--jbank, jshow from bit 0),
+	--and DIRSet, given while HOLD is '1', loads back what REG showed. Use them with
+	--rstn at '1'.
+	HOLD		:in std_logic	:='0';
+	REG			:out std_logic_vector(28 downto 0);
+	DIRSet		:in std_logic	:='0';
+	DIR			:in std_logic_vector(28 downto 0)	:=(others=>'0')
 );
 end memorymaps;
 
@@ -139,7 +149,18 @@ begin
 			jbank<=(others=>'0');
 			jshow<='0';
 		elsif(clk' event and clk='1')then
-		 if(ce='1')then
+		 if(DIRSet='1')then
+			IEROMn<=DIR(0);
+			TXWADR<=DIR(8 downto 1);
+			G_RAMSELb<=conv_integer(DIR(10 downto 9));
+			GVAM<=DIR(11);
+			extre<=DIR(12);
+			extwe<=DIR(13);
+			extsel<=DIR(22 downto 19) & DIR(17 downto 14);
+			lWRn<=DIR(18);
+			jbank<=DIR(27 downto 23);
+			jshow<=DIR(28);
+		 elsif(HOLD='0' and ce='1')then
 			if(IOWRn='0')then
 				case CPU_ADR(7 downto 0) is
 				when x"32" =>
@@ -207,6 +228,7 @@ begin
 	end process;
 	
 	G_EXTMODE<=GVAM;
+	REG<=jshow & jbank & extsel(7 downto 4) & lWRn & extsel(3 downto 0) & extwe & extre & GVAM & conv_std_logic_vector(G_RAMSELb,2) & TXWADR & IEROMn;
 	TXW_BASE<=TXWADR & x"00";
 	TXW_OFFSET<=x"0" & "00" & CPU_ADR(9 downto 0);
 	TXW_SUM<=TXW_BASE+TXW_OFFSET;

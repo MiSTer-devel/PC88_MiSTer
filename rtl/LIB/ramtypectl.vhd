@@ -25,6 +25,11 @@ use IEEE.std_logic_1164.all;
 --
 --No reset: the state is kept over the OSD reset and a PLL relock, as RAMFILL keeps
 --its own. A command lost to a PLL relock (cdc_hs is reset by it) is sent again.
+--
+--Savestate: REG is the type of the last fill, a load (DIRSet) sets it from DIR, as
+--the RAM comes back with the contents and the type it had. OSDTYPE stays as it is on
+--the OSD: if it differs, the next reset fills the RAM again. A savestate is taken and
+--loaded only with the CPUs out of reset (C_OK), so the state is not saved.
 entity RAMTYPECTL is
 port(
 	OSDTYPE	:in std_logic_vector(1 downto 0);
@@ -39,7 +44,11 @@ port(
 
 	RELOK	:out std_logic;
 
-	clk		:in std_logic
+	clk		:in std_logic;
+
+	REG		:out std_logic_vector(1 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(1 downto 0)	:=(others=>'0')
 );
 end RAMTYPECTL;
 
@@ -93,11 +102,15 @@ begin
 			when others =>
 				state<=C_IDLE;
 			end case;
+			if(DIRSet='1')then
+				ltype<=DIR;
+			end if;
 		end if;
 	end process;
 
 	START<=start_i;
 	CTYPE<=ltype;
+	REG<=ltype;
 	--Not registered: the release (caller) and a new command (C_OK above) are decided
 	--on the same clock from the same values, so they never both happen.
 	RELOK<='1' when state=C_OK and tsel=ltype else '0';

@@ -4,6 +4,11 @@ use IEEE.std_logic_arith.all;
 use IEEE.std_logic_unsigned.all;
 
 entity e8251 is
+generic(
+	--true where TxCn and RxCn are the same signal: DIRSet then loads txce and ltxcn with the
+	--bits of rxce and lrxcn, which always hold the same values. Without DIRSet it does nothing.
+	ONECLK	:boolean	:=false
+);
 port(
 	WRn		:in std_logic;
 	RDn		:in std_logic;
@@ -47,6 +52,7 @@ port(
 	--REG(57 downto 0): CMDDONE, BAUD, CLEN, PEN, PEV, STOP, TxEN, DTR, RxEN, RTS, cmdnum(2),
 	--  pereset, oereset, fereset, RxRDYb, oeset, peset, RXINT, TXINT, ltxemp, lrxcn, ltxcn,
 	--  rxce, txce, lRD_DAT, lRD_STA, lWR_DAT, lWR_CMD, RD_DAT, RD_STA, WR_DAT, WR_CMD, lWDAT, IOWDAT
+	--  (pereset, oereset and fereset are always the same: all three load pereset's bit)
 	--REG(60 downto 58): FE, OE, PE; (63 downto 61) and (66 downto 64): the receive and
 	--transmit prescalers; (102 downto 67): the receiver; (139 downto 103): the transmitter
 	HOLD	:in std_logic	:='0';
@@ -291,9 +297,16 @@ begin
 			lrxcn<=lrxcn(0) & RxCn;
 			ltxcn<=ltxcn(0) & TxCn;
 			if(DIRSet='1')then
-				txce<=DIR(28);
+				-- with ONECLK the transmit side's edge detector takes the same clock as the receive
+				-- side's from the same reset, so it holds the same values: it is loaded from theirs
+				if(ONECLK)then
+					txce<=DIR(29);
+					ltxcn<=DIR(33 downto 32);
+				else
+					txce<=DIR(28);
+					ltxcn<=DIR(31 downto 30);
+				end if;
 				rxce<=DIR(29);
-				ltxcn<=DIR(31 downto 30);
 				lrxcn<=DIR(33 downto 32);
 			elsif(HOLD='1')then
 				txce<=txce;
@@ -442,8 +455,9 @@ begin
 				end case;
 			end if;
 			if(DIRSet='1')then
-				fereset<=DIR(40);
-				oereset<=DIR(41);
+				-- the three are set and cleared together: all load pereset's bit
+				fereset<=DIR(42);
+				oereset<=DIR(42);
 				pereset<=DIR(42);
 				cmdnum<=conv_integer(DIR(44 downto 43));
 				RTS<=DIR(45);

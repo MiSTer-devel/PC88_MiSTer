@@ -83,7 +83,12 @@ module cmt_rec #(
 
 	// a byte is being captured; like cmt_serial's busy, it keeps the USART on the tape rate
 	// (instead of falling back to the RS-232C rate) when the motor stops mid-frame
-	output            cap_busy
+	output            cap_busy,
+	// HOLD is 1 while the machine is saved or loaded: every register keeps its value, so the
+	// tape pauses and goes on afterwards. The tape itself is not in the save. HOLD goes up only
+	// with no recording session open, the last one written out and no SD transfer under way,
+	// and a mount that comes meanwhile is given after it.
+	input             HOLD
 );
 
 // -- 8251 TxD -> bytes
@@ -103,7 +108,8 @@ cmt_capture u_cap (
 	.rxd(txd),
 	.dout(cap_byte), .dout_valid(cap_valid),
 	.frame_err(cap_ferr), .parity_err(cap_perr),
-	.busy(cap_busy)
+	.busy(cap_busy),
+	.HOLD(HOLD)
 );
 
 // -- bytes -> .t88 container
@@ -123,7 +129,8 @@ cmt_t88w #(.TICK_CLK(TICK_CLK), .PAY_MAX(PAY_MAX), .GAP_BYTES(GAP_BYTES)) u_t88w
 	.stop(w_stop),
 	.din(cap_byte), .din_valid(cap_valid),
 	.dout(t88_byte), .dout_valid(t88_valid), .dout_ack(w_dack),
-	.done(t88_done), .overrun(t88_ovr), .idle(t88_idle)
+	.done(t88_done), .overrun(t88_ovr), .idle(t88_idle),
+	.HOLD(HOLD)
 );
 
 // -- format detection, reusing cmt_fmt
@@ -140,7 +147,8 @@ cmt_fmt u_fmt (
 	// when recording is enabled would close the detector's 8-byte window, and a valid
 	// .t88 would be refused as "not a .t88 image".
 	.sd_buff_dout(sd_buff_dout), .sd_buff_wr(sd_buff_wr & own_rec),
-	.is_t88(is_t88)
+	.is_t88(is_t88),
+	.HOLD(HOLD)
 );
 
 // -- .t88 bytes -> SD blocks
@@ -164,7 +172,8 @@ cmt_wblk #(.FLUSH_CLK(FLUSH_CLK)) u_wblk (
 	.busy(r_busy),
 	.probe_start(probe_start),
 	.stop_src(w_stop),
-	.ev_req(ev_req), .ev_code(ev_code)
+	.ev_req(ev_req), .ev_code(ev_code),
+	.HOLD(HOLD)
 );
 
 // -- SD port owner, changed only between transfers
@@ -172,11 +181,13 @@ cmt_wblk #(.FLUSH_CLK(FLUSH_CLK)) u_wblk (
 // dropped; given back once the recorder is idle, under the same conditions.
 reg own_rec = 1'b0;
 always @(posedge clk) begin
+	if (!HOLD) begin
 	if (!rst_n) own_rec <= 1'b0;
 	else if (!own_rec) begin
 		if (r_busy && !play_rd && !sd_ack) own_rec <= 1'b1;
 	end else begin
 		if (!r_busy && !r_rd && !r_wr && !sd_ack) own_rec <= 1'b0;
+	end
 	end
 end
 
@@ -189,8 +200,10 @@ end
 // its probe read even when it does not own the port.
 reg own_lba = 1'b0;      // 1 = recorder's LBA, 0 = playback's; not reset
 always @(posedge clk) begin
+	if (!HOLD) begin
 	if      ( own_rec && (r_rd | r_wr)) own_lba <= 1'b1;
 	else if (!own_rec && play_rd)       own_lba <= 1'b0;
+	end
 end
 // Switch the LBA in the same clock as the request. own_lba is registered and lags by one
 // clock, so on the clock the owner changes, use the side that is requesting now.

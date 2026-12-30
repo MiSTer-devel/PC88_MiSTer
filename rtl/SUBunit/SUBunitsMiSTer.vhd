@@ -93,6 +93,17 @@ port(
 	-- which the SDRAM controller stops while its HOLD is '1': the two must be the same signal.
 	-- SS_HOLD reaches registers on ramclk and on clk21m, so it changes only on an edge they share. The
 	-- DIRSets come only while it is '1', each on the clock of its part.
+	-- the sub CPU (REG and REGX of T80a_ce, REGX in the upper 104 bits, and its register file
+	-- through RFA, RFRD, RFWE, RFDI, RFDO); its clock enables hold it
+	SS_BND			:out std_logic;
+	SS_REG			:out std_logic_vector(187 downto 0);
+	SS_DIRSet		:in std_logic	:='0';
+	SS_DIR			:in std_logic_vector(187 downto 0)	:=(others=>'0');
+	SS_RFA			:in std_logic_vector(2 downto 0)	:="000";
+	SS_RFRD			:in std_logic	:='0';
+	SS_RFWE			:in std_logic	:='0';
+	SS_RFDI			:in std_logic_vector(15 downto 0)	:=(others=>'0');
+	SS_RFDO			:out std_logic_vector(15 downto 0);
 	-- the sub CPU's 8255 (e8255's REG, DIRSet, DIR; HOLD while frozen)
 	SS_HOLD			:in std_logic	:='0';
 	SS_PPI_REG		:out std_logic_vector(60 downto 0);
@@ -151,7 +162,18 @@ component T80a_ce
         D           : inout std_logic_vector(7 downto 0);
         DOUT        : out std_logic_vector(7 downto 0);
         CE_R        : in std_logic;
-        CE_F        : in std_logic
+        CE_F        : in std_logic;
+        BND         : out std_logic;
+        REG         : out std_logic_vector(83 downto 0);
+        REGX        : out std_logic_vector(103 downto 0);
+        DIRSet      : in std_logic := '0';
+        DIR         : in std_logic_vector(83 downto 0) := (others => '0');
+        DIRX        : in std_logic_vector(103 downto 0) := (others => '0');
+        RFA         : in std_logic_vector(2 downto 0) := "000";
+        RFRD        : in std_logic := '0';
+        RFWE        : in std_logic := '0';
+        RFDI        : in std_logic_vector(15 downto 0) := (others => '0');
+        RFDO        : out std_logic_vector(15 downto 0)
     );
 end component;
 
@@ -761,6 +783,7 @@ port(
 end component;
 
 signal	CPUrstn	:std_logic;
+signal	SS_REGX,SS_DIRX	:std_logic_vector(103 downto 0);	-- REGX and DIRX of the CPU (NMI, below)
 -- CPUrstn with its release synchronised to ramclk, for the logic on ramclk
 signal	CPUrstnrm	:std_logic;
 signal	CPUrstnr	:std_logic;
@@ -887,8 +910,23 @@ begin
         D           =>CPUDAT,
         DOUT        =>CPUDAT_W,
         CE_R        =>CE_R,
-        CE_F        =>CE_F
+        CE_F        =>CE_F,
+        BND         =>SS_BND,
+        REG         =>SS_REG(83 downto 0),
+        REGX        =>SS_REGX,
+        DIRSet      =>SS_DIRSet,
+        DIR         =>SS_DIR(83 downto 0),
+        DIRX        =>SS_DIRX,
+        RFA         =>SS_RFA,
+        RFRD        =>SS_RFRD,
+        RFWE        =>SS_RFWE,
+        RFDI        =>SS_RFDI,
+        RFDO        =>SS_RFDO
 	);
+	-- NMI_n is '1' here, so OldNMI_n, NMI_s and NMICycle (REGX 47-45) are 1, 0 and 0 whenever SS_BND is '1'
+	SS_REG(187 downto 84)<=SS_REGX(103 downto 48) & "100" & SS_REGX(44 downto 0);
+	SS_DIRX<=SS_DIR(187 downto 132) & "100" & SS_DIR(128 downto 84);
+
 	-- A FH's sub CPU takes one wait state in every opcode fetch. An MA's does not,
 	-- so the wait is left out with the OnBoard sound board (MAMODE).
 	M1_other<=RAMWAIT or not FDC_WAITn;

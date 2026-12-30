@@ -39,6 +39,10 @@ use work.addressmap_pkg.all;
 --  Sub CPU RAM: HI F0h, LO 0Fh, except two pages with HI FFh, LO 00h.
 --MA ADPCM RAM: 64 bytes of 99h and 64 bytes of 66h repeating.
 --
+--Savestate: REG is the type of the last command, a load (DIRSet) sets it from DIR.
+--A savestate is taken and loaded only with the CPUs out of reset, after the fill
+--(S_DONE), so the state is not saved.
+--
 --S_WAIT: wait for the first command. S_START: wait until the SDRAM port is free.
 --S_FILL: SDRAM ranges, one byte at a time. S_SUB: sub CPU RAM. S_DONE: DONE high
 --until the next command. A PLL relock (rstn) during a fill starts the fill over
@@ -66,7 +70,11 @@ port(
 	RTYPE	:out std_logic_vector(1 downto 0);	-- type of the last command
 
 	clk		:in std_logic;
-	rstn	:in std_logic
+	rstn	:in std_logic;
+
+	REG		:out std_logic_vector(1 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(1 downto 0)	:=(others=>'0')
 );
 end RAMFILL;
 
@@ -166,6 +174,9 @@ begin
 				when others =>
 				end case;
 			end if;
+			if(DIRSet='1')then
+				ltype<=DIR;
+			end if;
 			--Registered before it crosses to clk21m. Made from the state on every clock,
 			--so it does not rest on the power-up level of a register that is only set.
 			if(state=S_DONE)then
@@ -206,5 +217,6 @@ begin
 
 	DONE<=doner;
 	RTYPE<=ltype;
+	REG<=ltype;
 
 end rtl;

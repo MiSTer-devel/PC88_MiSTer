@@ -47,7 +47,10 @@ module cmt_ev #(
 	input       [3:0] ev_code,
 
 	output reg        info_req,
-	output reg  [7:0] info
+	output reg  [7:0] info,
+	// HOLD is 1 while the machine is saved or loaded: every register keeps its value, so the
+	// tape pauses and goes on afterwards. The tape itself is not in the save.
+	input             HOLD
 );
 
 reg  [3:0] q [0:3];
@@ -59,6 +62,7 @@ wire empty = (cnt == 0);
 wire full  = (cnt == 3'd4);
 
 always @(posedge clk) begin
+	if (!HOLD) begin
 	info_req <= 1'b0;
 	if (!rst_n) begin
 		wp <= 0; rp <= 0; cnt <= 0; gap <= 0; info <= 0;
@@ -85,6 +89,7 @@ always @(posedge clk) begin
 		end
 		default: ;
 		endcase
+	end
 	end
 end
 

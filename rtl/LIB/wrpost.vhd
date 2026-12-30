@@ -46,7 +46,16 @@ port(
 	WAITi	:in std_logic;	-- busy from the SDRAM port
 
 	clk		:in std_logic;
-	rstn	:in std_logic
+	rstn	:in std_logic;
+
+	-- Save and restore: while HOLD is '1' every register keeps its value, REG shows them
+	-- all (STATE as its number, lRD, lWR, held, own, frd, fwr, pdat, pwe, padr, pkind from
+	-- bit 0), and DIRSet, given while HOLD is '1', loads DIR back. A number out of the
+	-- states loads as S_IDLE. rstn wins over both.
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(AWIDTH+KW+20 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(AWIDTH+KW+20 downto 0)	:=(others=>'0')
 );
 end WRPOST;
 
@@ -64,6 +73,7 @@ signal	pkind	:std_logic_vector(KW-1 downto 0);
 signal	posting	:std_logic;
 signal	late	:std_logic;	-- S_FREQ or S_FRUN
 signal	frd,fwr	:std_logic;	-- the request handed over late
+signal	stv		:std_logic_vector(2 downto 0);	-- STATE as its number, for REG
 begin
 	newreq<=(RD and not lRD) or (WR and not lWR);
 	posting<='1' when STATE=S_PREQ or STATE=S_PRUN else '0';
@@ -83,6 +93,26 @@ begin
 			pwe<=(others=>'0');
 			pkind<=(others=>'0');
 		elsif(clk' event and clk='1')then
+		 if(DIRSet='1')then
+			case DIR(2 downto 0) is
+				when "001" =>	STATE<=S_PREQ;
+				when "010" =>	STATE<=S_PRUN;
+				when "011" =>	STATE<=S_GAP;
+				when "100" =>	STATE<=S_FREQ;
+				when "101" =>	STATE<=S_FRUN;
+				when others =>	STATE<=S_IDLE;
+			end case;
+			lRD<=DIR(3);
+			lWR<=DIR(4);
+			held<=DIR(5);
+			own<=DIR(6);
+			frd<=DIR(7);
+			fwr<=DIR(8);
+			pdat<=DIR(16 downto 9);
+			pwe<=DIR(20 downto 17);
+			padr<=DIR(AWIDTH+20 downto 21);
+			pkind<=DIR(AWIDTH+KW+20 downto AWIDTH+21);
+		 elsif(HOLD='0')then
 			lRD<=RD;
 			lWR<=WR;
 			if(RD='0' and WR='0')then
@@ -142,8 +172,17 @@ begin
 					STATE<=S_GAP;
 				end if;
 			end case;
+		 end if;
 		end if;
 	end process;
+
+	stv<=	"001" when STATE=S_PREQ else
+			"010" when STATE=S_PRUN else
+			"011" when STATE=S_GAP else
+			"100" when STATE=S_FREQ else
+			"101" when STATE=S_FRUN else
+			"000";
+	REG<=pkind & padr & pwe & pdat & fwr & frd & own & held & lWR & lRD & stv;
 
 	oRD<=	'0' when posting='1' or STATE=S_GAP else
 			frd when late='1' else
