@@ -38,7 +38,19 @@ port(
 	VT15	:in std_logic	:='0';		-- 1:15kHz timing: every line read once
 	VRET24	:in integer range 0 to VWMAX-1	:=VRETMIN24;	-- retrace lines in 24kHz or 15kHz timing
 	HIVT	:in integer range 0 to HUWMAX-1	:=HIV24;	-- retrace characters of a line in 24kHz or 15kHz timing
-	HCHT	:in integer range 2 to HUVIS	:=HUVIS	-- characters shown a line in 24kHz or 15kHz timing
+	HCHT	:in integer range 2 to HUVIS	:=HUVIS;	-- characters shown a line in 24kHz or 15kHz timing
+
+	--Save and restore: while HOLD is '1' every register keeps its value (the line
+	--buffer too: its clock enable is held), REG shows those that make the graphics
+	--RAM reads (the state, the address, GRAMRD, the count, LINEEN, LOWRESb), and DIRSet,
+	--given while HOLD is '1', loads back what REG showed (DIR is not checked but for the
+	--state). The others and the line buffer
+	--make only the dots: they start again with the next line that is read (DAT1SEL with the
+	--next frame).
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(26 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(26 downto 0)	:=(others=>'0')
 );
 end GRAPHSCR;
 
@@ -69,7 +81,12 @@ port(
 	
 	clk		:in std_logic;
 	rstn	:in std_logic;
-	ce		:in std_logic := '1'
+	ce		:in std_logic := '1';
+
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(counts downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(counts downto 0)	:=(others=>'0')
 );
 end component;
 
@@ -119,13 +136,16 @@ signal	GAPL	:std_logic;
 signal	vivs	:integer range 0 to VWMAX-1;
 signal	GOVER	:std_logic;	-- 24kHz, 15kHz: past the 400 (200) graphic lines of a long text set
 signal	hivs	:integer range 0 to HUWMAX-1;
+signal	GRAMRDb	:std_logic;
+signal	bce		:std_logic;
 signal	gchs	:integer range 2 to HUVIS;	-- bytes read a line (the rest are past the line)
 
 begin
+	bce<=ce and not HOLD;
 	--The three planes and the line flag share the addresses and the write: one RAM 25 bits wide
 	--(WDATE is all 1 or all 0, so it is kept as one bit).
 	WDATX<=WDATE(0) & WDAT2 & WDAT1 & WDAT0;
-	bufx    :graphbuf generic map(25) port map(clk,WDATX,RADR,WADR,BUFWEL,RDATX,ce);
+	bufx    :graphbuf generic map(25) port map(clk,WDATX,RADR,WADR,BUFWEL,RDATX,bce);
 	RDAT0<=RDATX(7 downto 0);
 	RDAT1<=RDATX(15 downto 8);
 	RDAT2<=RDATX(23 downto 16);
@@ -142,6 +162,7 @@ begin
 	WDATE<=(others=>'1') when LINEEN='1' else (others=>'0');
 	
 	GRAMADR<=GRAMADRb;
+	GRAMRD<=GRAMRDb;
 
 	vivs<=VRET24 when VT24='1' else VIV;
 	--A text set may show more than 400 (15kHz 200) lines: the lines past them have no graphics
@@ -156,14 +177,25 @@ begin
 			BUFSTATE<=BS_IDLE;
 			WADR<=(others=>'0');
 			GRAMADRb<=(others=>'0');
-			GRAMRD<='0';
+			GRAMRDb<='0';
 			BUFWE<='0';
 			BUFCNT<=0;
 			DAT1SEL<='0';
 			LINEEN<='1';
 			GAPL<='0';
 		elsif(clk' event and clk='1')then
-		 if(ce='1')then
+		 if(DIRSet='1')then
+			if(conv_integer(DIR(2 downto 0))>BS_WRITE)then
+				BUFSTATE<=BS_IDLE;	-- a number out of the states starts over
+			else
+				BUFSTATE<=conv_integer(DIR(2 downto 0));
+			end if;
+			GRAMADRb<=DIR(16 downto 3);
+			GRAMRDb<=DIR(17);
+			BUFCNT<=conv_integer(DIR(24 downto 18));
+			LINEEN<=DIR(25);
+			LOWRESb<=DIR(26);
+		 elsif(HOLD='0' and ce='1')then
 			BUFWE<='0';
 			case BUFSTATE is
 			when BS_IDLE =>
@@ -190,19 +222,19 @@ begin
 					if(LOWRESb='0')then
 						if(LINEEN='1')then
 							BUFSTATE<=BS_RWAIT;
-							GRAMRD<='1';
+							GRAMRDb<='1';
 						else
 							BUFSTATE<=BS_LOFF;
 						end if;
 					else
 							BUFSTATE<=BS_RWAIT;
-							GRAMRD<='1';
+							GRAMRDb<='1';
 					end if;
 					if(GOVER='1')then
 						LINEEN<='0';
 						GAPL<='1';
 						BUFSTATE<=BS_LOFF;
-						GRAMRD<='0';
+						GRAMRDb<='0';
 					end if;
 				end if;
 			when BS_RWAIT =>
@@ -213,7 +245,7 @@ begin
 				if(GRAMWAIT='0')then
 					BUFWE<='1';
 					BUFSTATE<=BS_WRITE;
-					GRAMRD<='0';
+					GRAMRDb<='0';
 				end if;
 			when BS_LOFF =>
 				BUFWE<='1';
@@ -226,7 +258,7 @@ begin
 				if(BUFCNT<(gchs-1))then
 					if(LINEEN='1')then
 						BUFSTATE<=BS_RWAIT;
-						GRAMRD<='1';
+						GRAMRDb<='1';
 					else
 						BUFSTATE<=BS_LOFF;
 					end if;
@@ -254,8 +286,8 @@ begin
 		end if;
 	end process;
 
-	Hdelay	:delayer generic map(2) port map(HCOMP,DHCOMP,clk,rstn,ce);
-	Vdelay	:delayer generic map(4) port map(VCOMP,DVCOMP,clk,rstn,ce);
+	Hdelay	:delayer generic map(2) port map(HCOMP,DHCOMP,clk,rstn,ce,HOLD,open,'0');
+	Vdelay	:delayer generic map(4) port map(VCOMP,DVCOMP,clk,rstn,ce,HOLD,open,'0');
 	
 	MONOFL0<=(others=>MONOEN(0));
 	MONOFL1<=(others=>MONOEN(1));
@@ -275,7 +307,7 @@ begin
 			NXTDOTG<=(others=>'0');
 			RADR<=(others=>'0');
 		elsif(clk' event and clk='1')then
-		 if(ce='1')then
+		 if(HOLD='0' and ce='1')then
 
 -- Data	section
 			if(DHCOMP='1')then
@@ -332,7 +364,7 @@ begin
 			CURDOTE<=(others=>'0');
 			CURDOTG<=(others=>'0');
 		elsif(clk' event and clk='1')then
-		 if(ce='1')then
+		 if(HOLD='0' and ce='1')then
 			if(UCOUNT=0)then
 				BITOUT0<=NXTDOT0(7);
 				BITOUT1<=NXTDOT1(7);
@@ -363,6 +395,9 @@ begin
 		 end if;
 		end if;
 	end process;
+
+	REG<=LOWRESb & LINEEN & conv_std_logic_vector(BUFCNT,7) & GRAMRDb & GRAMADRb &
+		conv_std_logic_vector(BUFSTATE,3);
 
 end MAIN;
 				

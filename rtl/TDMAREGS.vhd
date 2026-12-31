@@ -60,7 +60,15 @@ port(
 	DMRSA	:out std_logic_vector(15 downto 0);
 	-- 24kHz, 15kHz: clocks of a text row (TRAMCONV, all ones otherwise). A row shorter than
 	-- DMABURST is moved in its own time less ROWGAP clocks, so the next request finds it done.
-	DMAROW	:in std_logic_vector(17 downto 0) := (others=>'1')
+	DMAROW	:in std_logic_vector(17 downto 0) := (others=>'1');
+
+	-- Save and restore: while HOLD is '1' every register keeps its value, REG shows
+	-- them all (the 8 channel registers from bit 0, the rest as in REG<= below), and
+	-- DIRSet, given while HOLD is '1', loads back what REG showed (DIR is not checked).
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(366 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(366 downto 0)	:=(others=>'0')
 );
 end TDMAREGS;
 
@@ -243,7 +251,52 @@ begin
 			lDMAREQ<="00";
 			TCR<='0';
 		elsif(clk' event and clk='1')then
+		 if(DIRSet='1')then
+			for i in 0 to 7 loop
+				CHREG(i)<=DIR(i*16+15 downto i*16);
+			end loop;
+			FL<=DIR(128);
+			RDCH<=DIR(129);
+			lRDn<=DIR(130);
+			lWRn<=DIR(131);
+			RDST<=DIR(133);
+			CA<=DIR(149 downto 134);
+			CC<=DIR(163 downto 150);
+			CM<=DIR(165 downto 164);
+			MAL<=DIR(166);
+			MTCS<=DIR(167);
+			MEN2<=DIR(132);
+			STP<=DIR(169);
+			TC2<=DIR(170);
+			UPD<=DIR(171);
+			SYNC<=DIR(172);
+			WEC<=DIR(174 downto 173);
+			BUSY<=DIR(175);
+			BCNT<=conv_integer(unsigned(DIR(190 downto 176)));
+			BLEN<=DIR(198 downto 191);
+			CA0<=DIR(214 downto 199);
+			CC0<=DIR(323) & DIR(228 downto 215);
+			SEGA<=DIR(246 downto 231);
+			M0A<=DIR(254 downto 247);
+			MB<=DIR(262 downto 255);
+			ACC<=conv_integer(unsigned(DIR(277 downto 263)));
+			WAF<=DIR(278);
+			SPT<=DIR(279);
+			SPM<=DIR(287 downto 280);
+			SPA<=DIR(303 downto 288);
+			RSA<=DIR(319 downto 304);
+			lDMAREQ<=DIR(321 downto 320);
+			TCR<=DIR(322);
+			BBURST<=conv_integer(unsigned(DIR(338 downto 324)))+1;
+			CCW<=DIR(339);
+			SGF<=DIR(340);
+			C3W<=DIR(341);
+			SP1M<=DIR(349 downto 342);
+			SP1A<=DIR(365 downto 350);
+			SPX<=DIR(366);
+		 elsif(HOLD='0')then
 		 if(ce='1')then
+			lWRn<=IOWRn;	-- (no reset value: it holds through the reset)
 			if(IOWRn='0' and lWRn='1')then
 				if(ADR=ADRCMD)then
 					FL<='0';
@@ -530,20 +583,20 @@ begin
 				SGF<='0';
 				C3W<='0';
 			end if;
-		end if;
-	end process;
-
-	process(clk,rstn)begin
-		if(rstn='0')then
-			TDMAEN<='0';
-		elsif(clk' event and clk='1')then
-		 if(ce='1')then
-			if(IOWRn='0' and lWRn='1' and ADR=ADRCMD)then
-				TDMAEN<=DAT(2);
-			end if;
-			lWRn<=IOWRn;
 		 end if;
 		end if;
 	end process;
+
+	-- TDMAEN is MEN2: both took DAT(2) of the same writes to ADRCMD, and both reset to 0
+	TDMAEN<=MEN2;
+
+	-- MEN2 is there twice (132 and 168; a load takes 132), and bits 229-230 are 0 and load nothing
+	assert DMABURST<=32512 report "TDMAREGS: REG holds the transfer counts in 15 bits" severity failure;
+	REG<=SPX & SP1A & SP1M & C3W & SGF & CCW & conv_std_logic_vector(BBURST-1,15) & CC0(14) &
+		TCR & lDMAREQ & RSA & SPA & SPM & SPT & WAF & conv_std_logic_vector(ACC,15) & MB & M0A & SEGA & "00" &
+		CC0(13 downto 0) & CA0 & BLEN & conv_std_logic_vector(BCNT,15) & BUSY & WEC & SYNC & UPD & TC2 & STP & MEN2 & MTCS &
+		MAL & CM & CC & CA & RDST &
+		MEN2 & lWRn & lRDn & RDCH & FL &
+		CHREG(7) & CHREG(6) & CHREG(5) & CHREG(4) & CHREG(3) & CHREG(2) & CHREG(1) & CHREG(0);
 end MAIN;
 

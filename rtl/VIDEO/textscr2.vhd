@@ -50,7 +50,18 @@ port(
 	VRET24	:in integer range 0 to VWMAX-1	:=VRETMIN24;	-- retrace lines in 24kHz or 15kHz timing
 	CHRL24	:in integer range CHRLMIN24 to CHRLMAX24	:=CHRLDEF24;	-- character height in 24kHz or 15kHz timing
 	TXT16	:in std_logic	:='1';	-- 31h bit 5: 0 blanks the text 4 lines in every 20 at 24kHz (below)
-	HIVT	:in integer range 0 to HUWMAX-1	:=HIV24	-- retrace characters of a line in 24kHz or 15kHz timing
+	HIVT	:in integer range 0 to HUWMAX-1	:=HIV24;	-- retrace characters of a line in 24kHz or 15kHz timing
+
+	--Save and restore: while HOLD is '1' every register keeps its value, REG shows
+	--the blink count, its two outputs and VMODEC (bits 1-5 are free), and DIRSet, given while HOLD is '1', loads
+	--back what REG showed (DIR is not checked). The others make only
+	--the dots, the font addresses and the text RAM address the screen reads, and start
+	--again by the next frame (HMODEC at VCOMP, LBASE in the retrace, the address, TROWADR
+	--and C_LOW at DVCOMP, B5CNT before the first display line, the rest each character).
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(13 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(13 downto 0)	:=(others=>'0')
 );
 end TEXTSCR2;
 
@@ -110,7 +121,12 @@ port(
 	
 	clk		:in std_logic;
 	rstn	:in std_logic;
-	ce		:in std_logic := '1'
+	ce		:in std_logic := '1';
+
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(counts downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(counts downto 0)	:=(others=>'0')
 );
 end component;
 
@@ -120,8 +136,8 @@ begin
 	iCURL<=conv_integer(CURL) when VT24='1' else conv_integer(CURL(4 downto 0));
 	iCURC<=conv_integer(CURC);
 
-	Hdelay	:delayer generic map(1) port map(HCOMP,DHCOMP,clk,rstn,ce);
-	Vdelay	:delayer generic map(2) port map(VCOMP,DVCOMP,clk,rstn,ce);
+	Hdelay	:delayer generic map(1) port map(HCOMP,DHCOMP,clk,rstn,ce,HOLD,open,'0');
+	Vdelay	:delayer generic map(2) port map(VCOMP,DVCOMP,clk,rstn,ce,HOLD,open,'0');
 
 	vivs<=VRET24 when VT24='1' else VIV;
 	hivs<=HIVT when VT24='1' else HIV;
@@ -155,7 +171,7 @@ begin
 			B5L1<='0';
 			B5VC<=0;
 		elsif(clk' event and clk='1')then
-		 if(ce='1')then
+		 if(HOLD='0' and ce='1')then
 			B5VC<=VCOUNT;
 			if(VCOUNT/=B5VC)then
 				if(VCOUNT<=vivs)then
@@ -179,7 +195,7 @@ begin
 		if(rstn='0')then
 			LBASE<=0;
 		elsif(clk' event and clk='1')then
-		 if(ce='1')then
+		 if(HOLD='0' and ce='1')then
 			if(VCOUNT<vivs)then
 				LBASE<=vivs;
 			elsif(LDIFF<0 or LDIFF>=CHRLINES*2)then
@@ -194,12 +210,15 @@ begin
 	--The cursor blinks at half the period of the text: it turns over when the blink count
 	--of the text (BICOUNT, from BLINKINT-1 down) is 0 or CBLINKINT, as a count of its own
 	--from CBLINKINT-1 would be 0 (both start at reset and step on each VCOMP).
+	assert BLINKINT<=64 report "TEXTSCR2: REG holds the blink count in 6 bits" severity failure;
 	assert BLINKINT=2*CBLINKINT report "TEXTSCR2: the cursor count is taken from the blink count" severity failure;
 	process(clk,rstn)begin
 		if(rstn='0')then
 			CURF<='1';
 		elsif(clk' event and clk='1')then
-		 if(ce='1')then
+		 if(DIRSet='1')then
+			CURF<=DIR(0);
+		 elsif(HOLD='0' and ce='1')then
 			if(VCOMP='1' and (BICOUNT=0 or BICOUNT=CBLINKINT))then
 				CURF<=not CURF;
 			end if;
@@ -212,7 +231,10 @@ begin
 			BLKF<='0';
 			BICOUNT<=BLINKINT-1;
 		elsif(clk' event and clk='1')then
-		 if(ce='1')then
+		 if(DIRSet='1')then
+			BLKF<=DIR(6);
+			BICOUNT<=conv_integer(DIR(12 downto 7));
+		 elsif(HOLD='0' and ce='1')then
 			if(VCOMP='1')then
 				if(BICOUNT=0)then
 					BLKF<=not BLKF;
@@ -232,7 +254,9 @@ begin
 			HMODEC<='0';
 			VMODEC<='0';
 		elsif(clk' event and clk='1')then
-		 if(ce='1')then
+		 if(DIRSet='1')then
+			VMODEC<=DIR(13);
+		 elsif(HOLD='0' and ce='1')then
 			if(VCOMP='1')then
 				HMODEC<=HMODE;
 				VMODEC<=VMODE;
@@ -262,7 +286,7 @@ begin
 			FRAMADR8<=(others=>'0');
 			C_LOW<=0;
 		elsif(clk' event and clk='1')then
-		 if(ce='1')then
+		 if(HOLD='0' and ce='1')then
 
 -- Data	section
 			if(DHCOMP='1')then
@@ -357,7 +381,7 @@ begin
 			BLINK<='0';
 			CURDOT<=(others=>'0');
 		elsif(clk' event and clk='1')then
-		 if(ce='1')then
+		 if(HOLD='0' and ce='1')then
 			if(HMODEC='1')then
 				if(UCOUNT=0)then
 					if(NXTFS='0')then
@@ -396,6 +420,7 @@ begin
 		end if;
 	end process;
 
+	REG<=VMODEC & conv_std_logic_vector(BICOUNT,6) & BLKF & "00000" & CURF;
 
 end MAIN;
 					

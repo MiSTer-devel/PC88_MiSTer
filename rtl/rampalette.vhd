@@ -25,7 +25,16 @@ port(
 	sce		:in std_logic := '1';
 	gclk		:in std_logic;
 	gce		:in std_logic := '1';
-	rstn	:in std_logic
+	rstn	:in std_logic;
+
+	--Save and restore: while HOLD is '1' every register keeps its value, REG shows
+	--the 10 entries as R, G, B, and DIRSet, given while HOLD is '1', loads
+	--back what REG showed (DIR is not checked). The output is not
+	--saved: the next dot replaces it. Both clocks must be the same one for this.
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(89 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(89 downto 0)	:=(others=>'0')
 );
 end rampalette;
 
@@ -58,7 +67,17 @@ begin
 			PAL_B(9)<="000";
 			PAL_G(9)<="000";
 		elsif(sclk' event and sclk='1')then
-		 if(sce='1')then
+		 if(DIRSet='1')then
+			for i in 0 to 8 loop
+				PAL_R(i)<=DIR(i*9+2 downto i*9);
+				PAL_G(i)<=DIR(i*9+5 downto i*9+3);
+				PAL_B(i)<=DIR(i*9+8 downto i*9+6);
+			end loop;
+			-- the background color (9) takes one bit into all three of each: they load their bit 0
+			PAL_R(9)<=(others=>DIR(81));
+			PAL_G(9)<=(others=>DIR(84));
+			PAL_B(9)<=(others=>DIR(87));
+		 elsif(HOLD='0' and sce='1')then
 			if(IOWRn='0')then
 				if(ADR>=x"54" and ADR<=x"5b")then
 					vnum:=ADR-x"54";
@@ -92,7 +111,7 @@ begin
 	mode  <=PMODE & GCOLOR & X_BIT & g_bit & CRTCEN;
 	process(gclk)begin
 		if(gclk' event and gclk='1')then
-		 if(gce='1')then
+		 if(HOLD='0' and gce='1')then
 			case(mode)is
 				when "00000"|"00001" =>
 					-- D-pal, Mono-CG, no T-bit, no G-bit: BG COLOR (Digital)
@@ -123,6 +142,17 @@ begin
 			end case;
 		 end if;
 		end if;
+	end process;
+
+	process(PAL_R,PAL_G,PAL_B)
+	variable v	:std_logic_vector(89 downto 0);
+	begin
+		for i in 0 to 9 loop
+			v(i*9+2 downto i*9):=PAL_R(i);
+			v(i*9+5 downto i*9+3):=PAL_G(i);
+			v(i*9+8 downto i*9+6):=PAL_B(i);
+		end loop;
+		REG<=v;
 	end process;
 	
 end MAIN;

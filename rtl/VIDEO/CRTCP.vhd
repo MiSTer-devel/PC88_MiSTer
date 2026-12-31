@@ -78,7 +78,21 @@ port(
 	SETZ		:in std_logic_vector(4 downto 0)	:="11000";	-- horizontal retrace - 2
 	SETOK		:in std_logic	:='0';
 	TSET		:out std_logic_vector(18 downto 0);	-- rows-1, height-1, first request line, for TRAMCONV
-	TLINE		:out std_logic_vector(6 downto 0)	-- characters a line of that set (H+Z+4), for TRAMCONV
+	TLINE		:out std_logic_vector(6 downto 0);	-- characters a line of that set (H+Z+4), for TRAMCONV
+
+	--Save and restore (cpuclk and clk must be the same clock): while SS_HOLD is '1' every
+	--register in here keeps its value, but for the font RAMs, which only the ROM loader
+	--writes (CRTCREGS and TRAMCONV have their own HOLD). SS_REG shows those that the CPU side
+	--sees, that last longer than a frame or that make the graphics RAM reads, and SS_DIRSet,
+	--given while SS_HOLD is '1', loads back what SS_REG showed (SS_DIR is not checked but for
+	--GRAPHSCR's state). The others make only the picture (the dots, the syncs and the display enable out, the text
+	--RAM address read for the screen) and start again by the next frame. All zero is a state
+	--every part can hold. The parts are in it as in SS_REG<= below (aHIV and aHUEND xored with
+	--their reset values).
+	SS_HOLD		:in std_logic	:='0';
+	SS_REG		:out std_logic_vector(247 downto 0);
+	SS_DIRSet	:in std_logic	:='0';
+	SS_DIR		:in std_logic_vector(247 downto 0)	:=(others=>'0')
 );
 end CRTCP;
 
@@ -114,7 +128,12 @@ port(
 	clk		:in std_logic;
 	rstn	:in std_logic;
 	CE3		:out std_logic;
-	HUENDT	:in integer range 0 to HUWMAX-1	:=HUWIDTH24-1
+	HUENDT	:in integer range 0 to HUWMAX-1	:=HUWIDTH24-1;
+
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(59 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(59 downto 0)	:=(others=>'0')
 );
 end component;
 
@@ -160,7 +179,12 @@ port(
 	VRET24	:in integer range 0 to VWMAX-1	:=VRETMIN24;
 	CHRL24	:in integer range CHRLMIN24 to CHRLMAX24	:=CHRLDEF24;
 	TXT16	:in std_logic	:='1';
-	HIVT	:in integer range 0 to HUWMAX-1	:=HIV24
+	HIVT	:in integer range 0 to HUWMAX-1	:=HIV24;
+
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(13 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(13 downto 0)	:=(others=>'0')
 );
 end component;
 
@@ -198,7 +222,12 @@ port(
 	VT15	:in std_logic	:='0';
 	VRET24	:in integer range 0 to VWMAX-1	:=VRETMIN24;
 	HIVT	:in integer range 0 to HUWMAX-1	:=HIV24;
-	HCHT	:in integer range 2 to HUVIS	:=HUVIS
+	HCHT	:in integer range 2 to HUVIS	:=HUVIS;
+
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(26 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(26 downto 0)	:=(others=>'0')
 );
 end component;
 
@@ -238,7 +267,9 @@ port(
 	clk		:in std_logic;
 	rstn	:in std_logic;
 	ce		:in std_logic := '1';
-	HIVT	:in integer range 0 to HUWMAX-1	:=HIV24
+	HIVT	:in integer range 0 to HUWMAX-1	:=HIV24;
+
+	HOLD	:in std_logic	:='0'
 );
 end component;
 
@@ -306,7 +337,12 @@ port(
 	sce		:in std_logic := '1';
 	gclk		:in std_logic;
 	gce		:in std_logic := '1';
-	rstn	:in std_logic
+	rstn	:in std_logic;
+
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(89 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(89 downto 0)	:=(others=>'0')
 );
 end component;
 
@@ -387,6 +423,15 @@ signal	nCHRL	:integer range 1 to 32;
 signal	nVRET	:integer range 0 to 256;
 signal	pVCOMP	:std_logic;
 signal	aDEF	:std_logic;	-- the clock after reset
+signal	ssr_own	:std_logic_vector(39 downto 0);
+signal	ssr_tim	:std_logic_vector(59 downto 0);
+signal	ssd_tim	:std_logic_vector(59 downto 0);	-- VTIMING's DIR
+signal	ssr_aro	:std_logic_vector(5 downto 0);
+signal	ssr_avr,ssr_ave	:std_logic_vector(10 downto 0);
+signal	ssr_ahv,ssr_ahe	:std_logic_vector(6 downto 0);	-- aHIV xor HIV24, aHUEND xor HUWIDTH24-1 (0 at reset)
+signal	ssr_txt	:std_logic_vector(13 downto 0);
+signal	ssr_grp	:std_logic_vector(26 downto 0);
+signal	ssr_pal	:std_logic_vector(89 downto 0);
 signal	vretmin	:integer range 0 to VRETMIN24;
 signal	xVRET	:integer range 0 to 256;
 signal	xDISP	:integer range 1 to ROWSMAX24*CHRLMAX24;
@@ -411,9 +456,12 @@ begin
 	HSY		=>HSY,
 	VFP		=>VFP,
 	VSY		=>VSY
-) port map(VT24,VT15,aVEND,VCOUNT,HUCOUNT,UCOUNT,HCOMP,VCOMP,clk2,clk3,clk,rstn,ce3b,aHUEND);
-	TXT	:textscr2 port map(TRAM_ADR,TRAM_DAT,FRAMADR,FRAMDAT,GRAMDAT,FRAMADR8,FRAMDAT8,T_BIT,T_FGCOLOR,T_BGCOLOR,T_BLINK,CURL,CURC,CURE,T_CURM,T_CBLINK,HMODE,VMODE,UCOUNT,HUCOUNT,VCOUNT,HCOMP,VCOMP,clk,rstn,ce3b,CURVMODE,VT24,VT15,aVRET,aCHRL,TXT16,aHIV);
-	GRP	:graphscr port map(GRAMADR,GRAMRD,GRAMWAIT,GRAMDAT0,GRAMDAT1,GRAMDAT2,G0_BIT,G1_BIT,G2_BIT,GM_BIT,GE_BIT,GG_BIT,GRAPHEN,LOWRES,MONOEN,UCOUNT,HUCOUNT,VCOUNT,HCOMP,VCOMP,clk,rstn,ce3b,VT24,VT15,aVRET,aHIV,aHCH);
+) port map(VT24,VT15,aVEND,VCOUNT,HUCOUNT,UCOUNT,HCOMP,VCOMP,clk2,clk3,clk,rstn,ce3b,aHUEND,
+		SS_HOLD,ssr_tim,SS_DIRSet,ssd_tim);
+	TXT	:textscr2 port map(TRAM_ADR,TRAM_DAT,FRAMADR,FRAMDAT,GRAMDAT,FRAMADR8,FRAMDAT8,T_BIT,T_FGCOLOR,T_BGCOLOR,T_BLINK,CURL,CURC,CURE,T_CURM,T_CBLINK,HMODE,VMODE,UCOUNT,HUCOUNT,VCOUNT,HCOMP,VCOMP,clk,rstn,ce3b,CURVMODE,VT24,VT15,aVRET,aCHRL,TXT16,aHIV,
+		SS_HOLD,ssr_txt,SS_DIRSet,SS_DIR(111 downto 98));
+	GRP	:graphscr port map(GRAMADR,GRAMRD,GRAMWAIT,GRAMDAT0,GRAMDAT1,GRAMDAT2,G0_BIT,G1_BIT,G2_BIT,GM_BIT,GE_BIT,GG_BIT,GRAPHEN,LOWRES,MONOEN,UCOUNT,HUCOUNT,VCOUNT,HCOMP,VCOMP,clk,rstn,ce3b,VT24,VT15,aVRET,aHIV,aHCH,
+		SS_HOLD,ssr_grp,SS_DIRSet,SS_DIR(138 downto 112));
 
 	--The cursor is as set by the CRTC (C of the RESET command): the whole row or
 	--its last line, blinking or not.
@@ -457,6 +505,17 @@ begin
 			pVCOMP<='0';
 			aDEF<='1';
 		elsif(clk' event and clk='1')then
+		 if(SS_DIRSet='1')then
+			aROWS<=conv_integer(SS_DIR(231) & SS_DIR(4 downto 0))+1;
+			aCHRL<=conv_integer(SS_DIR(9 downto 5))+CHRLMIN24;
+			aVRET<=conv_integer(SS_DIR(232) & SS_DIR(19 downto 10));
+			aVEND<=conv_integer(SS_DIR(233) & SS_DIR(29 downto 20));
+			aREQ0<=conv_integer(SS_DIR(37 downto 30));
+			pVCOMP<=SS_DIR(38);
+			aDEF<=SS_DIR(39);
+			aHIV<=conv_integer(SS_DIR(240 downto 234) xor conv_std_logic_vector(HIV24,7));
+			aHUEND<=conv_integer(SS_DIR(247 downto 241) xor conv_std_logic_vector(HUWIDTH24-1,7));
+		 elsif(SS_HOLD='0')then
 			pVCOMP<=VCOMP;
 			aDEF<='0';
 			if(aDEF='1' and VT15='1')then
@@ -486,6 +545,7 @@ begin
 					aREQ0<=nVRET-nCHRL;
 				end if;
 			end if;
+		 end if;
 		end if;
 	end process;
 	TSET<=conv_std_logic_vector(aROWS-1,6) & conv_std_logic_vector(aCHRL-1,5) & conv_std_logic_vector(aREQ0,8);
@@ -511,7 +571,8 @@ begin
 		HSY		=>HSY,
 		VFP		=>VFP,
 		VSY		=>VSY
-	) port map(VT24,VT15,aVRET,UCOUNT,HUCOUNT,VCOUNT,HCOMP,VCOMP,HSYNC,VSYNC,VISIBLE,VIDENb,HRTC,VRTC,clk,rstn,ce3b,aHIV);
+	) port map(VT24,VT15,aVRET,UCOUNT,HUCOUNT,VCOUNT,HCOMP,VCOMP,HSYNC,VSYNC,VISIBLE,VIDENb,HRTC,VRTC,clk,rstn,ce3b,aHIV,
+		SS_HOLD);
 	
 	F_REVERSE <= T_BGCOLOR(0) xor REVERSE;
 	A_REVERSE <= (others=>F_REVERSE);
@@ -566,12 +627,18 @@ begin
 		sce			=>cpuce,
 		gclk		=>clk,
 		gce			=>ce3b,
-		rstn	=>rstn
+		rstn	=>rstn,
+
+		HOLD	=>SS_HOLD,
+		REG		=>ssr_pal,
+		DIRSet	=>SS_DIRSet,
+		DIR		=>SS_DIR(228 downto 139)
 	);
 	
+	--the dot out: not saved (the next dot replaces it)
 	process(clk)begin
 		if(clk' event and clk='1')then
-		 if(ce3b='1')then
+		 if(SS_HOLD='0' and ce3b='1')then
 			COLNUMd<=COLNUM;
 			GE_BITd<=GE_BIT;
 			GG_BITd<=GG_BIT;
@@ -599,6 +666,18 @@ begin
 
 	gclk<=clk3;
 	CE3<=ce3b;
+
+	ssd_tim<=SS_DIR(230 downto 229) & SS_DIR(97 downto 40);
+	ssr_aro<=conv_std_logic_vector(aROWS-1,6);
+	ssr_avr<=conv_std_logic_vector(aVRET,11);
+	ssr_ave<=conv_std_logic_vector(aVEND,11);
+	ssr_own<=aDEF & pVCOMP & conv_std_logic_vector(aREQ0,8) & ssr_ave(9 downto 0) &
+		ssr_avr(9 downto 0) & conv_std_logic_vector(aCHRL-CHRLMIN24,5) &
+		ssr_aro(4 downto 0);
+	ssr_ahv<=conv_std_logic_vector(aHIV,7) xor conv_std_logic_vector(HIV24,7);
+	ssr_ahe<=conv_std_logic_vector(aHUEND,7) xor conv_std_logic_vector(HUWIDTH24-1,7);
+	SS_REG<=ssr_ahe & ssr_ahv & ssr_ave(10) & ssr_avr(10) & ssr_aro(5) & ssr_tim(59 downto 58) &
+		ssr_pal & ssr_grp & ssr_txt & ssr_tim(57 downto 0) & ssr_own;
 
 end MAIN;
 

@@ -3,6 +3,7 @@
 
 library IEEE;
 use IEEE.std_logic_1164.all;
+use IEEE.numeric_std.all;
 
 --Adds wait states to CPU reads and writes of graphic VRAM selected for direct
 --access (5Ch-5Eh) in V1S and N.
@@ -28,7 +29,15 @@ port(
 	ce_f	:in std_logic;
 	rstn	:in std_logic;
 
-	T24		:in std_logic	-- '1' in 24kHz timing
+	T24		:in std_logic;	-- '1' in 24kHz timing
+
+	--Save and restore: while HOLD is '1' every register keeps its value, REG shows
+	--them all, and DIRSet, given while HOLD is '1', loads back what REG showed (DIR is
+	--not checked). All zero in REG is a state it can hold.
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(8 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(8 downto 0)	:=(others=>'0')
 );
 end GVSWAIT;
 
@@ -54,30 +63,43 @@ begin
 			done<='0';
 			kok<='0';
 		elsif(clk' event and clk='1')then
-			lsel<=SEL;
-			if(SEL='1' and lsel='0')then
-				kok<=STR;
-			end if;
-			if(SEL='0')then
-				cnt<=0;
-				done<='0';
-				if(lsel='1' and en='1' and kok='1')then
-					if(k=4)then
-						k<=0;
-					else
-						k<=k+1;
-					end if;
+			if(DIRSet='1')then
+				k<=to_integer(unsigned(DIR(2 downto 0)));
+				cnt<=to_integer(unsigned(DIR(5 downto 3)));
+				lsel<=DIR(6);
+				done<=DIR(7);
+				kok<=DIR(8);
+			elsif(HOLD='0')then
+				lsel<=SEL;
+				if(SEL='1' and lsel='0')then
+					kok<=STR;
 				end if;
-			elsif(ce_f='1' and OTHERWAIT='0')then
-				if(en='1' and cnt<target and done='0')then
-					cnt<=cnt+1;
-				else
-					done<='1';
+				if(SEL='0')then
+					cnt<=0;
+					done<='0';
+					if(lsel='1' and en='1' and kok='1')then
+						if(k=4)then
+							k<=0;
+						else
+							k<=k+1;
+						end if;
+					end if;
+				elsif(ce_f='1' and OTHERWAIT='0')then
+					if(en='1' and cnt<target and done='0')then
+						cnt<=cnt+1;
+					else
+						done<='1';
+					end if;
 				end if;
 			end if;
 		end if;
 	end process;
 
 	WAITn<='0' when SEL='1' and en='1' and OTHERWAIT='0' and cnt<target and done='0' else '1';
+
+	REG<=kok & done &
+		lsel &
+		std_logic_vector(to_unsigned(cnt,3)) &
+		std_logic_vector(to_unsigned(k,3));
 
 end rtl;
