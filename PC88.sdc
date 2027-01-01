@@ -72,9 +72,13 @@ set pc88_sub "$pc88_top|SUBunitsMiSTer:SUBU"
 # on the other clock (cdc_sync2.vhd). They are listed by name, so a new one
 # stays in the report until it is added here.
 set pats {}
-foreach s {SINTMs S2INTMs INT0s INT2s INT4s LDROEs LDRWRs LDRACKs FILLDONEs
+foreach s {LDROEs LDRWRs LDRACKs FILLDONEs
            FDEREQs FDEACKs FECREQs FECACKs SNDREQs SNDACKs RTCSTBs RTCCKs MSTBs CDIs DCDs} {
 	lappend pats "$pc88_top|cdc_sync2:$s|s1"
+}
+# the interrupt lines into rclk, in intsync
+foreach s {SINTMs S2INTMs INT0s INT2s INT4s} {
+	lappend pats "$pc88_top|intsync:INTS|cdc_sync2:$s|s1"
 }
 foreach p [list "$pc88_sub|cdc_sync2:MON0Ss" "$pc88_sub|cdc_sync2:MON1Ss" \
 	"$pc88_sub|cdc_sync2:RV0s" "$pc88_sub|cdc_sync2:RV1s" \
@@ -214,3 +218,50 @@ set_max_delay -from [pc88_cdc_regs "RTC from" [list "$pc88_top|IO_WRS:IOW10|b\[0
 # The four bits are used only after two equal samples, so a bit that arrives
 # one clock later than the others is not seen as a mix. One rclk clock is used.
 set_max_delay -from $pc88_rclk -to [pc88_cdc_regs "port 30h" {emu:emu|cmt_port30_s1[*]}] 13.176
+
+# Savestates: the parts' words reach ss_ctl without a register (ss_vec, ORed) and ss_ctl takes
+# them in rcap on every rclk. A word is used only from what rcap took one rclk before the third
+# common edge after its address was put out (ss_ctl.sv: S_WW, S_VLW, S_FB3), with the machine frozen
+# (ss_hold) and the address held from that first edge to the next common one. The last register
+# to change before that is opn_ss's RAM, on the second common edge (clk21m), three rclk before.
+# So rcap gets three rclk, and a hold check against the launch edge (nothing is launched on
+# the edge it is taken on).
+set ssrcap [pc88_cdc_regs "ss_ctl rcap" {emu:emu|ss_ctl:ss_ctl|rcap[*]}]
+set_multicycle_path -setup -end 3 -to $ssrcap
+set_multicycle_path -hold  -end 2 -to $ssrcap
+
+# Savestates: ss_ctl puts out the address, the word and the write strobes of the parts' words
+# (ss_adr, ss_wdata, ss_wr) only on a common edge (ss_ctl.sv: com). The reset drops the
+# strobes on any edge, but they are only high while a load holds the reset off (lhold). A part on
+# clk21m takes them on the next clk21m edge, four rclk later: four rclk for setup, and a hold
+# check against the edge they are launched on.
+set ssbus [pc88_cdc_regs "ss_ctl bus" [list {emu:emu|ss_ctl:ss_ctl|ss_adr[*]} {emu:emu|ss_ctl:ss_ctl|ss_wdata[*]} {emu:emu|ss_ctl:ss_ctl|ss_wr}]]
+set_multicycle_path -setup -start 4 -from $ssbus -to $pc88_clk21
+set_multicycle_path -hold  -start 3 -from $ssbus -to $pc88_clk21
+
+# Savestates: ss_adr and ss_wr reach a Z80's register file (ss_t80rf: RFA, RFWE, RFRD),
+# whose read ports A (Regs_AddrA is RFA while RFWE) and C (RFRD) lead on into the CPU (the ALU, the
+# flags, the microcode) and to ss_t80rf's rd. They change only while the machine is frozen (the
+# CPUs' enables held at '0'), on a common edge, and stay until a common edge or more later; the
+# machine runs on three common edges or more after their last change (ss_ctl.sv: S_LC to S_RUN).
+# What the read multiplexers put out while they change is taken only by registers that are not
+# enabled while frozen (or that take DIR then), or by rd, which takes it again every second clock
+# and is used 12 rclk later. So the paths through those multiplexers get four rclk. The writes that
+# take effect while frozen (RFA, RFWE and RFDI into the address, the enables and the data of RegsH
+# and RegsL) do not go through them and keep one rclk. (Paths through them do reach RegsH and RegsL,
+# through the CPU's own write address and data, but those are taken only with the CPU's enable, or
+# are not selected while RFWE.)
+set ssrf_from [pc88_cdc_regs "ss_ctl rf" [list {emu:emu|ss_ctl:ss_ctl|ss_adr[*]} {emu:emu|ss_ctl:ss_ctl|ss_wr}]]
+foreach {inst short} [list \
+	"$pc88_top|T80a_ce:CPU" {emu|PC88_top|CPU} \
+	"$pc88_sub|T80a_ce:cpu" {emu|PC88_top|SUBU|cpu}] {
+	set mux [get_pins -nowarn "$inst|T80:u0|T80_Reg:Regs|Mux*|combout"]
+	set mux [add_to_collection $mux [get_pins -nowarn "$short|u0|Regs|Mux*|combout"]]
+	if {[get_collection_size $mux] == 0} {
+		post_message -type critical_warning "PC88.sdc: ss_ctl rf: no read multiplexer in $inst|T80:u0|T80_Reg:Regs"
+	} else {
+		post_message -type info "PC88.sdc: ss_ctl rf: $inst: [get_collection_size $mux] pins"
+		set_multicycle_path -setup -end 4 -from $ssrf_from -through $mux -to $pc88_rclk
+		set_multicycle_path -hold  -start 3 -from $ssrf_from -through $mux -to $pc88_rclk
+	}
+}

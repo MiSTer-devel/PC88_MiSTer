@@ -3,6 +3,7 @@ LIBRARY	IEEE,work;
 	USE IEEE.STD_LOGIC_ARITH.ALL;
 	USE	IEEE.STD_LOGIC_UNSIGNED.ALL;
 	USE	WORK.addressmap_pkg.ALL;
+	USE	WORK.ss_index_pkg.ALL;
 	
 entity PC88MiSTer is
 generic(
@@ -66,6 +67,7 @@ port(
 	mist_mounted	:in std_logic_vector(3 downto 0);	--SRAM & HDD & FDD1 &FDD0
 	mist_readonly	:in std_logic_vector(3 downto 0);
 	mist_imgsize	:in std_logic_vector(63 downto 0);
+	mist_held		:in std_logic_vector(1 downto 0)	:="00";	-- a mount notice of a drive held over a freeze (ss_mnt): no write-back starts
 
 	mist_lba		:out std_logic_vector(31 downto 0);
 	mist_rd			:out std_logic_vector(3 downto 0);
@@ -117,6 +119,45 @@ port(
 	pCOM_RxD	:in std_logic;
 	pCOM_CTS	:in std_logic;
 	pCOM_RTS	:out std_logic;
+
+	-- Savestates: the word bus of ss_ctl (rclk; the strobes are levels from one common
+	-- edge of rclk and clk21m to the next) and what the parts tell it
+	ss_hold		:in std_logic	:='0';
+	ss_adr		:in std_logic_vector(9 downto 0)	:=(others=>'0');
+	ss_wdata	:in std_logic_vector(63 downto 0)	:=(others=>'0');
+	ss_wr		:in std_logic	:='0';
+	ss_wdef		:in std_logic	:='0';
+	ss_replay	:in std_logic	:='0';
+	ss_rdata_r	:out std_logic_vector(63 downto 0);	-- the words of the rclk parts (taken on rclk)
+	ss_rdata_c	:out std_logic_vector(63 downto 0);	-- the words of the clk21m parts (taken on rclk too)
+	ss_busy		:out std_logic;
+	ss_refuse	:out std_logic;		-- a part cannot be saved now (the sound shadow)
+	ss_fzsnd	:out std_logic;		-- nothing pending inside the sound chips
+	ss_fzbnd	:out std_logic;		-- both CPUs are at an instruction boundary (and SUB_S2Mdl holds one value), in the video side's save window
+	ss_fzce		:out std_logic;		-- a CPU clock enable is on at this rclk edge
+	ss_fzpbusy	:out std_logic;		-- the port of the CPU to the clk21m devices is serving an access
+	ss_fzpacc	:out std_logic;		-- the CPU is accessing that port
+	ss_fzidle	:out std_logic;		-- the parts saved only while quiet are so (a save waits for it)
+	ss_fzdisk	:out std_logic;		-- the disk side a load keeps is quiet (a load waits for it)
+	ss_ok		:out std_logic;		-- the SDRAM engine has nothing of the machine in flight (may freeze)
+	ss_mreq		:in std_logic	:='0';	-- the ss port of the SDRAM (one word a round, while held)
+	ss_mwr		:in std_logic	:='0';
+	ss_madr		:in std_logic_vector(RAMAWIDTH-1 downto 0)	:=(others=>'0');
+	ss_mwdat	:in std_logic_vector(15 downto 0)	:=(others=>'0');
+	ss_mrdat	:out std_logic_vector(15 downto 0);
+	ss_mack		:out std_logic;
+	ss_reload	:in std_logic	:='0';	-- the end of a save (the parts go on from where they were)
+	ms_req		:in std_logic	:='0';	-- the memory port of the block RAMs (area ss_madr(23 downto 16),
+	ms_rdat		:out std_logic_vector(15 downto 0);	-- word ss_madr(15 downto 0), data ss_mwdat, write ss_mwr)
+	ms_ack		:out std_logic;
+	ss_dk		:out std_logic_vector(8 downto 0);	-- the drives (diskemu_mister's SSDK) and, in bit 8, the disk
+													-- emulator busy (not SSIDLE: a save or a load is then refused)
+	ss_dsig		:out std_logic_vector(31 downto 0);	-- the disks in the drives (diskemu_mister's SSSIG)
+	ss_clkcount	:out std_logic_vector(4 downto 0);	-- the SDRAM's slot count (the round a load resumes on)
+	ss_rstok	:out std_logic;		-- the reset of the machine released (CPU_rstnr high for 255 rclk: its
+								-- synchronizing stages further on are released by then)
+	ss_cfgok	:out std_logic;		-- the OSD settings that cross to rclk (CFGX) have crossed
+	ss_fdeadr	:out std_logic_vector(RAMAWIDTH-1 downto 0);	-- the SDRAM address the FD emulator reads (FDEB's ADR)
 
 	-- A real keyboard on the user port (SNAC)
 	pSnacKbEn	:in std_logic	:='0';
@@ -216,7 +257,21 @@ component SDRAMCde0cvDEMU2
 		CLOCKM			:in std_logic;
 		
 		memclk			:in std_logic;
-		rstn			:in std_logic
+		rstn			:in std_logic;
+
+		HOLD			:in std_logic	:='0';
+		REG				:out std_logic_vector(6*AWIDTH+265 downto 0);
+		DIRSet			:in std_logic	:='0';
+		DIR				:in std_logic_vector(6*AWIDTH+265 downto 0)	:=(others=>'0');
+		SS_OK			:out std_logic;
+		SS_QUIET		:out std_logic;
+		SS_MREQ			:in std_logic	:='0';
+		SS_MWR			:in std_logic	:='0';
+		SS_MADR			:in std_logic_vector(AWIDTH-1 downto 0)	:=(others=>'0');
+		SS_MWDAT		:in std_logic_vector(15 downto 0)	:=(others=>'0');
+		SS_MRDAT		:out std_logic_vector(15 downto 0);
+		SS_MACK			:out std_logic;
+		CLKCNT			:out std_logic_vector(4 downto 0)
 	);
 end component;
 
@@ -272,7 +327,12 @@ port(
 
 	clk			:in std_logic;
 	rstn		:in std_logic;
-	ce			:in std_logic := '1'
+	ce			:in std_logic := '1';
+
+	HOLD		:in std_logic	:='0';
+	REG			:out std_logic_vector(28 downto 0);
+	DIRSet		:in std_logic	:='0';
+	DIR			:in std_logic_vector(28 downto 0)	:=(others=>'0')
 );
 end component;
 
@@ -299,8 +359,92 @@ component T80a_ce
         D           : inout std_logic_vector(7 downto 0);
         DOUT        : out std_logic_vector(7 downto 0);
         CE_R        : in std_logic;
-        CE_F        : in std_logic
+        CE_F        : in std_logic;
+        BND         : out std_logic;
+        REG         : out std_logic_vector(83 downto 0);
+        REGX        : out std_logic_vector(103 downto 0);
+        DIRSet      : in std_logic := '0';
+        DIR         : in std_logic_vector(83 downto 0) := (others => '0');
+        DIRX        : in std_logic_vector(103 downto 0) := (others => '0');
+        RFA         : in std_logic_vector(2 downto 0) := "000";
+        RFRD        : in std_logic := '0';
+        RFWE        : in std_logic := '0';
+        RFDI        : in std_logic_vector(15 downto 0) := (others => '0');
+        RFDO        : out std_logic_vector(15 downto 0)
     );
+end component;
+
+component ss_vwin
+	port(
+		VT24	:in std_logic;
+		TSET	:in std_logic_vector(18 downto 0);
+		DMWE	:in std_logic_vector(1 downto 0);
+		DMPD	:in std_logic;
+		DMREQ	:in std_logic_vector(1 downto 0);
+		WIN		:out std_logic;
+		CRT_REG		:in std_logic_vector(247 downto 0);
+		CRT_CREG	:out std_logic_vector(SS_CRT_N-1 downto 0);
+		CRT_CDIR	:in std_logic_vector(SS_CRT_N-1 downto 0);
+		CRT_DIR		:out std_logic_vector(247 downto 0);
+		TCNV_REG	:in std_logic_vector(1934 downto 0);
+		TCNV_CREG	:out std_logic_vector(SS_TCNV_N-1 downto 0);
+		TCNV_CDIR	:in std_logic_vector(SS_TCNV_N-1 downto 0);
+		TCNV_DIR	:out std_logic_vector(1934 downto 0);
+		TDMA_REG	:in std_logic_vector(366 downto 0);
+		TDMA_CREG	:out std_logic_vector(SS_TDMA_N-1 downto 0);
+		TDMA_CDIR	:in std_logic_vector(SS_TDMA_N-1 downto 0);
+		TDMA_DIR	:out std_logic_vector(366 downto 0);
+		TOPR_REG	:in std_logic_vector(14 downto 0);
+		TOPR_CREG	:out std_logic_vector(SS_TOPR_N-1 downto 0);
+		TOPR_CDIR	:in std_logic_vector(SS_TOPR_N-1 downto 0);
+		TOPR_DIR	:out std_logic_vector(14 downto 0);
+		TSR_REG		:in std_logic_vector(5 downto 0);
+		TSR_CREG	:out std_logic_vector(SS_TSR_N-1 downto 0);
+		TSR_CDIR	:in std_logic_vector(SS_TSR_N-1 downto 0);
+		TSR_DIR		:out std_logic_vector(5 downto 0)
+	);
+end component;
+
+component ss_vec
+	generic(
+		W		:positive;
+		SS_BASE	:natural;
+		VER		:std_logic_vector(15 downto 0)	:=x"0001";
+		DEF		:std_logic_vector				:="0"
+	);
+	port(
+		clk		:in std_logic;
+		ss_adr	:in std_logic_vector(9 downto 0);
+		ss_wdata:in std_logic_vector(63 downto 0);
+		ss_wr	:in std_logic;
+		ss_wdef	:in std_logic;
+		ss_rdata:out std_logic_vector(63 downto 0);
+
+		REG		:in std_logic_vector(W-1 downto 0);
+		DIR		:out std_logic_vector(W-1 downto 0);
+		DIRSet	:out std_logic
+	);
+end component;
+
+component ss_t80rf
+	generic(
+		SS_BASE	:natural
+	);
+	port(
+		clk		:in std_logic;
+		ss_adr	:in std_logic_vector(9 downto 0);
+		ss_wdata:in std_logic_vector(63 downto 0);
+		ss_wr	:in std_logic;
+		ss_wdef	:in std_logic;
+		HOLD	:in std_logic;
+		ss_rdata:out std_logic_vector(63 downto 0);
+
+		RFA		:out std_logic_vector(2 downto 0);
+		RFRD	:out std_logic;
+		RFWE	:out std_logic;
+		RFDI	:out std_logic_vector(15 downto 0);
+		RFDO	:in std_logic_vector(15 downto 0)
+	);
 end component;
 
 component RAMCLR
@@ -326,7 +470,8 @@ component TEXTRAM
 	GENERIC
 	(
 		DWIDTH		: integer := 8;
-		AWIDTH		: integer := 12
+		AWIDTH		: integer := 12;
+		MS_ID		: integer := 255
 	);
 	PORT
 	(
@@ -340,7 +485,18 @@ component TEXTRAM
 		q_a		: OUT STD_LOGIC_VECTOR (DWIDTH-1 DOWNTO 0);
 		q_b		: OUT STD_LOGIC_VECTOR (DWIDTH-1 DOWNTO 0);
 		ce_a		: IN STD_LOGIC  := '1';
-		ce_b		: IN STD_LOGIC  := '1'
+		ce_b		: IN STD_LOGIC  := '1';
+		HOLD		: IN STD_LOGIC := '0';
+		REG			: OUT STD_LOGIC_VECTOR (2*AWIDTH-1 DOWNTO 0);
+		DIRSet		: IN STD_LOGIC := '0';
+		DIR			: IN STD_LOGIC_VECTOR (2*AWIDTH-1 DOWNTO 0) := (others=>'0');
+		MS_REQ		: IN STD_LOGIC := '0';
+		MS_WR		: IN STD_LOGIC := '0';
+		MS_ADR		: IN STD_LOGIC_VECTOR (23 DOWNTO 0) := (others=>'0');
+		MS_WDAT		: IN STD_LOGIC_VECTOR (15 DOWNTO 0) := (others=>'0');
+		MS_RDAT		: OUT STD_LOGIC_VECTOR (15 DOWNTO 0);
+		MS_ACK		: OUT STD_LOGIC;
+		MS_REL		: IN STD_LOGIC := '0'
 	);
 END component;
 
@@ -418,7 +574,12 @@ port(
 	SETZ		:in std_logic_vector(4 downto 0)	:="11000";
 	SETOK		:in std_logic	:='0';
 	TSET		:out std_logic_vector(18 downto 0);
-	TLINE		:out std_logic_vector(6 downto 0)
+	TLINE		:out std_logic_vector(6 downto 0);
+
+	SS_HOLD		:in std_logic	:='0';
+	SS_REG		:out std_logic_vector(247 downto 0);
+	SS_DIRSet	:in std_logic	:='0';
+	SS_DIR		:in std_logic_vector(247 downto 0)	:=(others=>'0')
 );
 end component;
 
@@ -477,7 +638,12 @@ port(
 
 	clk		:in std_logic;
 	rstn	:in std_logic;
-	ce		:in std_logic
+	ce		:in std_logic;
+
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(112 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(112 downto 0)	:=(others=>'0')
 );
 end component;
 
@@ -515,7 +681,12 @@ port(
 	LASTDo2	:out std_logic_vector(7 downto 0);
 
 	clk		:in std_logic;
-	rstn	:in std_logic
+	rstn	:in std_logic;
+
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(23 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(23 downto 0)	:=(others=>'0')
 );
 end component;
 
@@ -573,7 +744,12 @@ port(
 
 	clk		:in std_logic;
 	rstn	:in std_logic;
-	ce		:in std_logic := '1'
+	ce		:in std_logic := '1';
+
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(8 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(8 downto 0)	:=(others=>'0')
 );
 end component;
 
@@ -601,7 +777,12 @@ port(
 
 	clk		:in std_logic;
 	rstn	:in std_logic;
-	ce		:in std_logic := '1'
+	ce		:in std_logic := '1';
+
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(16 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(16 downto 0)	:=(others=>'0')
 );
 end component;
 
@@ -616,7 +797,12 @@ port(
 
 	clk		:in std_logic;
 	ce_f	:in std_logic;
-	rstn	:in std_logic
+	rstn	:in std_logic;
+
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(0 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(0 downto 0)	:=(others=>'0')
 );
 end component;
 
@@ -631,13 +817,19 @@ port(
 
 	clk		:in std_logic;
 	ce_f	:in std_logic;
-	rstn	:in std_logic
+	rstn	:in std_logic;
+
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(1 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(1 downto 0)	:=(others=>'0')
 );
 end component;
 
 component SUBMEM
 generic(
-	AWIDTH	:integer	:=25
+	AWIDTH	:integer	:=25;
+	MS_ID	:integer	:=255
 );
 port(
 	ADR		:in std_logic_vector(AWIDTH-1 downto 0);
@@ -649,7 +841,18 @@ port(
 	LDDAT	:in std_logic_vector(7 downto 0);
 	LDWR	:in std_logic;
 
-	clk		:in std_logic
+	clk		:in std_logic;
+	HOLD	:in std_logic := '0';
+	REG		:out std_logic_vector(28 downto 0);
+	DIRSet	:in std_logic := '0';
+	DIR		:in std_logic_vector(28 downto 0) := (others=>'0');
+	MS_REQ	:in std_logic := '0';
+	MS_WR	:in std_logic := '0';
+	MS_ADR	:in std_logic_vector(23 downto 0) := (others=>'0');
+	MS_WDAT	:in std_logic_vector(15 downto 0) := (others=>'0');
+	MS_RDAT	:out std_logic_vector(15 downto 0);
+	MS_ACK	:out std_logic;
+	MS_REL	:in std_logic := '0'
 );
 end component;
 
@@ -677,7 +880,12 @@ port(
 	WAITi	:in std_logic;
 
 	clk		:in std_logic;
-	rstn	:in std_logic
+	rstn	:in std_logic;
+
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(AWIDTH+KW+20 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(AWIDTH+KW+20 downto 0)	:=(others=>'0')
 );
 end component;
 
@@ -695,7 +903,12 @@ port(
 	ce_f	:in std_logic;
 	rstn	:in std_logic;
 
-	T24		:in std_logic
+	T24		:in std_logic;
+
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(8 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(8 downto 0)	:=(others=>'0')
 );
 end component;
 
@@ -711,7 +924,12 @@ port(
 
 	clk		:in std_logic;
 	ce_f	:in std_logic;
-	rstn	:in std_logic
+	rstn	:in std_logic;
+
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(2 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(2 downto 0)	:=(others=>'0')
 );
 end component;
 
@@ -727,7 +945,12 @@ port(
 
 	clk		:in std_logic;
 	ce_f	:in std_logic;
-	rstn	:in std_logic
+	rstn	:in std_logic;
+
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(2 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(2 downto 0)	:=(others=>'0')
 );
 end component;
 
@@ -749,7 +972,12 @@ port(
 	PH15	:in std_logic;
 	PH24	:in std_logic;
 	L200	:in std_logic;
-	HRET	:in std_logic
+	HRET	:in std_logic;
+
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(43 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(43 downto 0)	:=(others=>'0')
 );
 end component;
 
@@ -767,7 +995,12 @@ port(
 
 	clk		:in std_logic;
 	ce_f	:in std_logic;
-	rstn	:in std_logic
+	rstn	:in std_logic;
+
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(35 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(35 downto 0)	:=(others=>'0')
 );
 end component;
 
@@ -776,7 +1009,32 @@ port(
 	d		:in std_logic;
 	q		:out std_logic;
 
-	clk		:in std_logic
+	clk		:in std_logic;
+
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(1 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(1 downto 0)	:="00"
+);
+end component;
+
+component intsync
+port(
+	INTn_OPN	:in std_logic;
+	INTn_FM2	:in std_logic;
+	SINTM		:in std_logic;
+	S2INTM		:in std_logic;
+	RTI			:in std_logic;
+	INT_COMRX	:in std_logic;
+	INTLr		:out std_logic_vector(2 downto 0);
+
+	clk21m		:in std_logic;
+	rclk		:in std_logic;
+
+	HOLD		:in std_logic	:='0';
+	REG			:out std_logic_vector(12 downto 0);
+	DIRSet		:in std_logic	:='0';
+	DIR			:in std_logic_vector(12 downto 0)	:=(others=>'0')
 );
 end component;
 
@@ -799,7 +1057,11 @@ port(
 	RTYPE	:out std_logic_vector(1 downto 0);
 
 	clk		:in std_logic;
-	rstn	:in std_logic
+	rstn	:in std_logic;
+
+	REG		:out std_logic_vector(1 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(1 downto 0)	:=(others=>'0')
 );
 end component;
 
@@ -817,7 +1079,11 @@ port(
 
 	RELOK	:out std_logic;
 
-	clk		:in std_logic
+	clk		:in std_logic;
+
+	REG		:out std_logic_vector(1 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(1 downto 0)	:=(others=>'0')
 );
 end component;
 
@@ -839,7 +1105,15 @@ port(
 	b_data	:out std_logic_vector(AW-1 downto 0);
 	b_rdata	:in std_logic_vector(BW-1 downto 0);
 	b_clk	:in std_logic;
-	b_rstn	:in std_logic
+	b_rstn	:in std_logic;
+
+	HOLD	:in std_logic	:='0';
+	REGA	:out std_logic_vector(AW+BW+5 downto 0);
+	DIRSetA	:in std_logic	:='0';
+	DIRA	:in std_logic_vector(AW+BW+5 downto 0)	:=(others=>'0');
+	REGB	:out std_logic_vector(AW+BW+6 downto 0);
+	DIRSetB	:in std_logic	:='0';
+	DIRB	:in std_logic_vector(AW+BW+6 downto 0)	:=(others=>'0')
 );
 end component;
 
@@ -864,7 +1138,12 @@ port(
 	ACKRDAT	:in std_logic_vector(15 downto 0);
 
 	clk		:in std_logic;
-	rstn	:in std_logic
+	rstn	:in std_logic;
+
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(2*AWIDTH+38 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(2*AWIDTH+38 downto 0)	:=(others=>'0')
 );
 end component;
 
@@ -880,7 +1159,12 @@ port(
 
 	clk		:in std_logic;
 	ce_f	:in std_logic;
-	rstn	:in std_logic
+	rstn	:in std_logic;
+
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(1 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(1 downto 0)	:=(others=>'0')
 );
 end component;
 
@@ -936,11 +1220,18 @@ port(
 	DMSPX	:out std_logic;
 	DMSPA	:out std_logic_vector(15 downto 0);
 	DMRSA	:out std_logic_vector(15 downto 0);
-	DMAROW	:in std_logic_vector(17 downto 0) := (others=>'1')
+	DMAROW	:in std_logic_vector(17 downto 0) := (others=>'1');
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(366 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(366 downto 0)	:=(others=>'0')
 );
 end component;
 
 component TRAMCONV
+generic(
+	MS_ID		:integer	:=255
+);
 port(
 	TVRMODE		:in std_logic;
 	TMODE		:in std_logic;
@@ -1008,7 +1299,19 @@ port(
 	DU			:out std_logic;
 	clk			:in std_logic;
 	ce			:in std_logic;
-	rstn		:in std_logic
+	rstn		:in std_logic;
+
+	HOLD		:in std_logic	:='0';
+	REG			:out std_logic_vector(1934 downto 0);
+	DIRSet		:in std_logic	:='0';
+	DIR			:in std_logic_vector(1934 downto 0)	:=(others=>'0');
+	MS_REQ		:in std_logic	:='0';
+	MS_WR		:in std_logic	:='0';
+	MS_ADR		:in std_logic_vector(23 downto 0)	:=(others=>'0');
+	MS_WDAT		:in std_logic_vector(15 downto 0)	:=(others=>'0');
+	MS_RDAT		:out std_logic_vector(15 downto 0);
+	MS_ACK		:out std_logic;
+	MS_REL		:in std_logic	:='0'
 );
 end component;
 
@@ -1126,7 +1429,12 @@ port(
 	ce_f	:in std_logic;
 	clk		:in std_logic;
 	rstn	:in std_logic;
-	rstnc	:in std_logic
+	rstnc	:in std_logic;
+
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(70 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(70 downto 0)	:=(others=>'0')
 );
 end component;
 
@@ -1147,7 +1455,12 @@ port(
 	RTCIN	:in std_logic_vector(64 downto 0);
 
  	sclk	:in std_logic;
-	rstn	:in std_logic
+	rstn	:in std_logic;
+
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(67 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(67 downto 0)	:=(others=>'0')
 );
 end component;
 
@@ -1176,7 +1489,12 @@ port(
 	
 	clk		:in std_logic;
 	rstn	:in std_logic;
-	ce		:in std_logic := '1'
+	ce		:in std_logic := '1';
+
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(60 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(60 downto 0)	:=(others=>'0')
 );
 end component;
 
@@ -1196,11 +1514,19 @@ port(
 	
 	clk		:in std_logic;
 	rstn	:in std_logic;
-	ce		:in std_logic := '1'
+	ce		:in std_logic := '1';
+
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(15 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(15 downto 0)	:=(others=>'0')
 );
 end component;
 
 component e8251
+generic(
+	ONECLK	:boolean	:=false
+);
 port(
 	WRn		:in std_logic;
 	RDn		:in std_logic;
@@ -1232,7 +1558,12 @@ port(
 	RxCn	:in std_logic;
 	
 	clk		:in std_logic;
-	rstn	:in std_logic
+	rstn	:in std_logic;
+
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(139 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(139 downto 0)	:=(others=>'0')
 );
 end component;
 
@@ -1271,6 +1602,8 @@ port(
 	FM2_RDn	:out std_logic;
 	FM2_ADR	:out std_logic_vector(1 downto 0);
 	FM2_RDAT:in std_logic_vector(7 downto 0)	:=(others=>'1');
+	PBUSY	:out std_logic;
+	PACC	:out std_logic;
 
 	fclk	:in std_logic;
 	frstn	:in std_logic
@@ -1314,7 +1647,12 @@ port(
 	SFT		:out std_logic;
 
 	clk		:in std_logic;
-	rstn	:in std_logic
+	rstn	:in std_logic;
+
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(selWIDTH+24 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(selWIDTH+24 downto 0)	:=(others=>'0')
 );
 end component;
 
@@ -1331,7 +1669,7 @@ port(
 );
 end component;
 
-component SUBunitsMiSTer
+component SUBunitsMiSTer is
 generic(
 	sysclk	:integer	:=21477;		--in kHz
 	memclk	:integer	:=80000;			--in kHz
@@ -1370,6 +1708,7 @@ port(
 	mist_mounted	:in std_logic_vector(3 downto 0);	--SRAM & HDD & FDD1 &FDD0
 	mist_readonly	:in std_logic_vector(3 downto 0);
 	mist_imgsize	:in std_logic_vector(63 downto 0);
+	mist_held		:in std_logic_vector(1 downto 0)	:="00";	-- a mount notice of a drive held over a freeze (ss_mnt): no write-back starts
 
 	mist_lba		:out std_logic_vector(31 downto 0);
 	mist_rd			:out std_logic_vector(3 downto 0);
@@ -1401,8 +1740,10 @@ port(
 	EMULOADING		:out std_logic;
 	EMUBUSY			:out std_logic;
 	FDCBUSY			:out std_logic;
-	MAMODE			:in std_logic;
+	MAMODE			:in std_logic;	-- '1': no opcode fetch wait, as on the MA
 	CPUCLK			:in std_logic;
+	-- High for one ramclk cycle where CPUCLK rises / falls. The sub CPU side
+	-- runs on ramclk and advances only on these cycles.
 	CE_R			:in std_logic;
 	CE_F			:in std_logic;
 	clk21m			:in std_logic;
@@ -1410,7 +1751,49 @@ port(
 	pclk			:in std_logic;
 	vclk			:in std_logic;
 	srstn			:in std_logic;
-	rstn			:in std_logic
+	rstn			:in std_logic;
+
+	-- Savestates: the sub CPU (REG and REGX of T80a_ce, REGX in the upper 104 bits, and its
+	-- register file through RFA, RFRD, RFWE, RFDI, RFDO); hold it with its clock enables
+	SS_BND			:out std_logic;
+	SS_REG			:out std_logic_vector(187 downto 0);
+	SS_DIRSet		:in std_logic	:='0';
+	SS_DIR			:in std_logic_vector(187 downto 0)	:=(others=>'0');
+	SS_RFA			:in std_logic_vector(2 downto 0)	:="000";
+	SS_RFRD			:in std_logic	:='0';
+	SS_RFWE			:in std_logic	:='0';
+	SS_RFDI			:in std_logic_vector(15 downto 0)	:=(others=>'0');
+	SS_RFDO			:out std_logic_vector(15 downto 0);
+	-- the sub CPU's 8255 (e8255's REG, DIRSet, DIR; HOLD while frozen)
+	SS_HOLD			:in std_logic	:='0';
+	SS_PPI_REG		:out std_logic_vector(60 downto 0);
+	SS_PPI_DIRSet	:in std_logic	:='0';
+	SS_PPI_DIR		:in std_logic_vector(60 downto 0)	:=(others=>'0');
+	-- the rest of the sub CPU side on ramclk: M1WAIT, the latches at F4h and F8h, the F8h read
+	-- detector and the interrupt acknowledge (M1WAIT 0, IOf4 1-9, IOf8 10-18, IOf8r 19-20, INTC 21),
+	-- and the FDC port's cclk side (FDP 22-67)
+	SS_RS_REG		:out std_logic_vector(67 downto 0);
+	SS_RS_DIRSet	:in std_logic	:='0';
+	SS_RS_DIR		:in std_logic_vector(67 downto 0)	:=(others=>'0');
+	-- the small parts on clk21m: SPIN0 (0-23), SPIN1 (24-47), FDCBUSY (48), MTS0 (49-76), MTS1 (77-104),
+	-- the half-ms tick of FDT (105-129), the synchronizers RV0s, RV1s, MON0Ss, MON1Ss (130-137) and
+	-- FECC (138-155), and the FDC port's fclk side (FDP 156-197)
+	SS_CS_REG		:out std_logic_vector(197 downto 0);
+	SS_CS_DIRSet	:in std_logic	:='0';
+	SS_CS_DIR		:in std_logic_vector(197 downto 0)	:=(others=>'0');
+	-- the FDC (FDCs and its parts, on clk21m; the layout is FDCs' REG)
+	SS_FD_REG		:out std_logic_vector(1955 downto 0);
+	SS_FD_DIRSet	:in std_logic	:='0';
+	SS_FD_DIR		:in std_logic_vector(1955 downto 0)	:=(others=>'0');
+	SS_FD_IDLE		:out std_logic;
+	-- the disk emulator (diskemu_mister and its parts, on clk21m; the layout is diskemu_mister's REG),
+	-- and whether it may be saved now (SSIDLE: no image being loaded or written back)
+	SS_DE_REG		:out std_logic_vector(4126 downto 0);
+	SS_DE_DIRSet	:in std_logic	:='0';
+	SS_DE_DIR		:in std_logic_vector(4126 downto 0)	:=(others=>'0');
+	SS_DE_IDLE		:out std_logic;
+	SS_DE_DK		:out std_logic_vector(7 downto 0);
+	SS_DE_SIG		:out std_logic_vector(31 downto 0)
 );
 end component;
 
@@ -1587,6 +1970,53 @@ component JTOPNA
 	);
 end component;
 
+component opn_ss
+	generic(
+		OPNA	:integer	:=1;
+		SS_BASE	:std_logic_vector(9 downto 0)	:=(others=>'0')
+	);
+	port(
+		clk			:in std_logic;
+		rst			:in std_logic;
+		cen			:in std_logic;
+		cen_off		:in std_logic;
+		cpu_din		:in std_logic_vector(7 downto 0);
+		cpu_addr	:in std_logic_vector(1 downto 0);
+		cpu_cs_n	:in std_logic;
+		cpu_wr_n	:in std_logic;
+		cpu_rd_n	:in std_logic;
+		irq_n		:out std_logic;
+		mute		:out std_logic;
+		fz_ok		:out std_logic;
+		refuse		:out std_logic;
+		ss_hold		:in std_logic;
+		ss_adr		:in std_logic_vector(9 downto 0);
+		ss_wdata	:in std_logic_vector(63 downto 0);
+		ss_wr		:in std_logic;
+		ss_wdef		:in std_logic;
+		ss_replay	:in std_logic;
+		ss_rdata	:out std_logic_vector(63 downto 0);
+		ss_busy		:out std_logic;
+		c_rst		:out std_logic;
+		c_cen		:out std_logic;
+		c_din		:out std_logic_vector(7 downto 0);
+		c_addr		:out std_logic_vector(1 downto 0);
+		c_cs_n		:out std_logic;
+		c_wr_n		:out std_logic;
+		c_rd_n		:out std_logic;
+		c_hold		:out std_logic;
+		c_adr		:out std_logic_vector(5 downto 0);
+		c_wr		:out std_logic;
+		c_wdata		:out std_logic_vector(63 downto 0);
+		c_rdata		:in std_logic_vector(63 downto 0);
+		c_busy		:in std_logic;
+		c_cur_ch	:in std_logic_vector(2 downto 0);
+		c_cur_op	:in std_logic_vector(1 downto 0);
+		c_sch		:in std_logic;
+		c_irq_n		:in std_logic
+	);
+end component;
+
 component DDS_OPN
     generic(
         add_val	:integer	:=624;
@@ -1694,7 +2124,12 @@ port(
 	cout	:out std_logic;
 	
 	clk		:in std_logic;
-	rstn	:in std_logic
+	rstn	:in std_logic;
+
+	HOLD	:in std_logic	:='0';
+	REG		:out std_logic_vector(dwidth downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(dwidth downto 0)	:=(others=>'0')
 );
 end component;
 
@@ -1738,6 +2173,8 @@ signal	TCROSS_ce	:std_logic;
 signal	SDI			:std_logic;
 signal	CPUADR		:std_logic_vector(15 downto 0);
 signal	RAMADR		:std_logic_vector(RAMAWIDTH-1 downto 0);
+signal	ms_rdat_tram,ms_rdat_tvram,ms_rdat_subm,ms_rdat_tcnv	:std_logic_vector(15 downto 0);
+signal	ms_ack_tram,ms_ack_tvram,ms_ack_subm,ms_ack_tcnv,ms_rel	:std_logic;
 signal	RAM_WR		:std_logic;
 signal	RAM_RD		:std_logic;
 signal	RAM_WDAT	:std_logic_vector(7 downto 0);
@@ -2053,8 +2490,110 @@ signal	KANJI2RD	:std_logic;
 signal	cpuclkb,subclkb	:std_logic;
 signal	subce_r,subce_f	:std_logic;
 signal	cpuce_r,cpuce_f	:std_logic;
+signal	cpuce_rg,cpuce_fg,subce_rg,subce_fg	:std_logic;	-- the clock enables before the savestate freeze
+-- Savestates: the words of the parts (ss_vec)
+signal	ssrd_cpu,ssrd_sub,ssrd_cpurf,ssrd_subrf,ssrd_us,ssrd_rtc,ssrd_intc,ssrd_ints	:std_logic_vector(63 downto 0);
+signal	crt_set	:std_logic;
+signal	ssrd_crt,ssrd_creg,ssrd_tdma,ssrd_galu	:std_logic_vector(63 downto 0);
+signal	creg_set,tdma_set,galu_set,tcnv_set,ppim_set,ppis_set	:std_logic;
+signal	ssrd_ppim,ssrd_ppis,ssrd_wt	:std_logic_vector(63 downto 0);
+signal	wt_set,iol_set,mmap_set,knj_set,wrp_set,topr_set	:std_logic;
+signal	ssrd_topr	:std_logic_vector(63 downto 0);
+signal	ssrd_cfga,ssrd_cfgb	:std_logic_vector(63 downto 0);
+signal	ssrd_topc	:std_logic_vector(63 downto 0);
+signal	topc_set	:std_logic;
+signal	ssrd_sdr	:std_logic_vector(63 downto 0);
+signal	sdr_set		:std_logic;
+signal	ssrd_brg,ssrd_brq	:std_logic_vector(63 downto 0);
+signal	brg_set,brq_set	:std_logic;
+signal	brg_reg,brg_dir	:std_logic_vector(6*RAMAWIDTH+122 downto 0);	-- the SDRAM bridges and their ACK synchronizers (clk21m)
+signal	brq_reg,brq_dir	:std_logic_vector(5 downto 0);	-- their REQ synchronizers (rclk)
+signal	ssrd_tsr,ssrd_tsc	:std_logic_vector(63 downto 0);
+signal	tsr_set,tsc_set	:std_logic;
+signal	tsr_reg,tsr_dir	:std_logic_vector(5 downto 0);	-- the synchronizers BRQs, DCDs, CDIs (rclk)
+signal	tsc_reg,tsc_dir	:std_logic_vector(3 downto 0);	-- the synchronizers RTCSTBs, RTCCKs (clk21m)
+signal	ssrd_mou	:std_logic_vector(63 downto 0);
+signal	mou_set		:std_logic;
+signal	mou_reg,mou_dir	:std_logic_vector(67 downto 0);	-- the mouse, then its strobe synchronizer (clk21m)
+signal	ssrd_rma	:std_logic_vector(63 downto 0);
+signal	rma_set		:std_logic;
+signal	rma_reg,rma_dir	:std_logic_vector(80 downto 0);	-- the read registers of TRAM, TVRAM and the sub CPU memory (rclk)
+signal	ssrd_subr	:std_logic_vector(63 downto 0);
+signal	subr_set	:std_logic;
+signal	subr_reg,subr_dir	:std_logic_vector(67 downto 0);	-- the rest of the sub CPU side on rclk (SUBunitsMiSTer)
+signal	ssrd_subc	:std_logic_vector(63 downto 0);
+signal	subc_set	:std_logic;
+signal	subc_reg,subc_dir	:std_logic_vector(197 downto 0);
+signal	subc_creg,subc_cdir	:std_logic_vector(SS_SUBC_N-1 downto 0);	-- the bits of SS_SUBC_KEEP
+signal	ssrd_fdc	:std_logic_vector(63 downto 0);
+signal	fdc_set		:std_logic;
+signal	ssrd_demu	:std_logic_vector(63 downto 0);
+signal	demu_set	:std_logic;
+signal	demu_reg,demu_dir	:std_logic_vector(4126 downto 0);
+signal	demu_creg,demu_cdir	:std_logic_vector(SS_DEMU_N-1 downto 0);	-- the disk emulator (diskemu_mister and its parts, clk21m)
+signal	FDCSSIDLE	:std_logic;	-- the FDC runs no command and seeks no drive, and the drives write nothing (SS_FD_IDLE)
+signal	sdr_quiet	:std_logic;	-- the SDRAM controller has no job and no request (SS_QUIET)
+signal	dsk_quiet	:std_logic;	-- the FDC, the emulated drives and their two SDRAM bridges are quiet
+signal	sdr_creg,sdr_cdir	:std_logic_vector(SS_SDR_N-1 downto 0);
+signal	brg_creg,brg_cdir	:std_logic_vector(SS_BRG_N-1 downto 0);
+signal	EMUSSIDLE	:std_logic;	-- the disk emulator may be saved now
+signal	fdc_creg,fdc_cdir	:std_logic_vector(SS_FDC_N-1 downto 0);
+signal	fdc_reg,fdc_dir	:std_logic_vector(1955 downto 0);	-- the FDC (FDCs and its parts, clk21m)
+signal	sdr_reg,sdr_dir	:std_logic_vector(6*RAMAWIDTH+265 downto 0);	-- the requests side of the SDRAM controller
+-- what a load gives the bits of sdr_reg that are not saved: ss_sdr_idle's, but VIDADRb's bits 15 up (266+2*RAMAWIDTH on)
+-- those of GRAMADRW, ADDR_GVRAM's, the only address VIDADRb takes (it is set again before it is read)
+function sdr_idle return std_logic_vector is
+	variable v	:std_logic_vector(6*RAMAWIDTH+265 downto 0):=ss_sdr_idle;
+begin
+	v(266+3*RAMAWIDTH-1 downto 266+2*RAMAWIDTH+15):=ADDR_GVRAM(RAMAWIDTH-1 downto 15);
+	return v;
+end sdr_idle;
+signal	topc_reg,topc_dir	:std_logic_vector(39 downto 0);	-- the 600Hz timer, the 8251 clock divider, then RAMTYPECTL's type (clk21m)
+signal	timp_reg,timp_dir	:std_logic_vector(25 downto 0);	-- REG and DIR of TIMP600 (its selcounter, bit 25, is 0)
+signal	cfga_set,cfgb_set	:std_logic;
+signal	cfga_reg,cfga_dir	:std_logic_vector(17 downto 0);	-- CFGX side A (clk21m)
+signal	cfgb_reg,cfgb_dir	:std_logic_vector(18 downto 0);	-- CFGX side B (rclk)
+-- the top's own registers on rclk, from bit 0: HRTCr, VRTCr, RAM_WAITr, tcnvcnt (4), tcnv_ce, sb2m,
+-- sb2c, sbnc, BUSSELr, GVARM, VT24, VT15 (not SUB_S2Mdl: a save waits until it holds one value)
+signal	topr_reg,topr_dir	:std_logic_vector(14 downto 0);
+signal	ssrd_wrp	:std_logic_vector(63 downto 0);
+signal	wrp_reg,wrp_dir	:std_logic_vector(RAMAWIDTH+34+20 downto 0);	-- WRPOST (AWIDTH RAMAWIDTH, KW 34)
+signal	wrp_regp,wrp_dirp	:std_logic_vector(RAMAWIDTH+34+20 downto 0);	-- REG and DIR of WRPOST (padr(20), padr(23) are 0)
+signal	ssrd_knj	:std_logic_vector(63 downto 0);
+signal	knj_reg,knj_dir	:std_logic_vector(31 downto 0);	-- the kanji ROM addresses, KNJ1 then KNJ2
+signal	ssrd_mmap	:std_logic_vector(63 downto 0);
+signal	mmap_reg,mmap_dir	:std_logic_vector(30 downto 0);	-- memorymaps, then RAMFILL's type (EXTTYPE)
+signal	ssrd_iol	:std_logic_vector(63 downto 0);
+signal	iol_reg,iol_dir	:std_logic_vector(105 downto 0);	-- the I/O latches, IOW10 to IOWaa
+signal	wt_reg,wt_dir	:std_logic_vector(106 downto 0);	-- the wait models, from FMWAIT to GVWAIT, then JISW
+signal	ppim_reg,ppim_dir,ppis_reg,ppis_dir	:std_logic_vector(60 downto 0);
+signal	ssrd_tcnv	:std_logic_vector(63 downto 0);
+signal	tcnv_reg,tcnv_dir	:std_logic_vector(1934 downto 0);
+signal	creg_reg,creg_dir	:std_logic_vector(112 downto 0);
+signal	tdma_reg,tdma_dir	:std_logic_vector(366 downto 0);
+signal	galu_reg,galu_dir	:std_logic_vector(23 downto 0);
+signal	crt_reg,crt_dir	:std_logic_vector(247 downto 0);
+signal	cpu_bnd,sub_bnd	:std_logic;
+signal	crt_creg,crt_cdir	:std_logic_vector(SS_CRT_N-1 downto 0);
+signal	tcnv_creg,tcnv_cdir	:std_logic_vector(SS_TCNV_N-1 downto 0);
+signal	tdma_creg,tdma_cdir	:std_logic_vector(SS_TDMA_N-1 downto 0);
+signal	topr_creg,topr_cdir	:std_logic_vector(SS_TOPR_N-1 downto 0);
+signal	tsr_creg,tsr_cdir	:std_logic_vector(SS_TSR_N-1 downto 0);
+signal	ss_vwinok	:std_logic;	-- the video side is in its save window (ss_vwin)
+signal	cpu_reg,cpu_dir,sub_reg,sub_dir	:std_logic_vector(187 downto 0);
+signal	cpu_regx,cpu_dirx	:std_logic_vector(103 downto 0);	-- REGX and DIRX of the main CPU (SS_CPU_MAIN: NMI)
+signal	cpu_rfa,sub_rfa	:std_logic_vector(2 downto 0);	-- the CPUs' register files (ss_t80rf)
+signal	cpu_rfrd,cpu_rfwe,sub_rfrd,sub_rfwe	:std_logic;
+signal	cpu_rfdi,cpu_rfdo,sub_rfdi,sub_rfdo	:std_logic_vector(15 downto 0);
+signal	cpu_set,sub_set,us_set,rtc_set,intc_set,ints_set	:std_logic;
+signal	us_reg,us_dir	:std_logic_vector(139 downto 0);
+signal	rtc_reg,rtc_dir	:std_logic_vector(67 downto 0);
+signal	intc_reg,intc_dir	:std_logic_vector(70 downto 0);
+signal	intc_regp,intc_dirp	:std_logic_vector(70 downto 0);	-- REG and DIR of INTCONTS (SS_INTC_FIXM)
+signal	ints_reg,ints_dir	:std_logic_vector(12 downto 0);
 -- CPU_rstn with its release synchronised to rclk, for the CPU side on rclk
 signal	CPU_rstnrm,CPU_rstnr	:std_logic;
+signal	rstok_cnt	:integer range 0 to 255 :=0;	-- save and restore: rclk since CPU_rstnr went high (outside the machine)
 
 signal	srstn		:std_logic;
 --srstn comes from the rclk domain. Synchronise its deassertion to clk21m;
@@ -2071,6 +2610,9 @@ signal	SUB_HTS2M	:std_logic_vector(3 downto 0);
 signal	SUB_HRM2S	:std_logic_vector(3 downto 0);
 signal	SUB_HRS2M	:std_logic_vector(3 downto 0);
 signal	SUB_S2Mdl	:std_logic_vector(24*8-1 downto 0);
+signal	SUB_S2Mi	:std_logic_vector(23 downto 0);
+signal	s2m_cnt	:integer range 0 to 7;	-- rclk the lines into SUB_S2Mdl have not changed (up to 7)
+signal	s2m_still	:std_logic;	-- SUB_S2Mdl holds one value after this edge: a save may freeze on it
 signal	SUB_TXS2Md	:std_logic_vector(7 downto 0);
 signal	SUB_RXS2Md	:std_logic_vector(7 downto 0);
 signal	SUB_HTS2Md	:std_logic_vector(3 downto 0);
@@ -2127,10 +2669,6 @@ signal	INTn_SB1	:std_logic;
 signal	INTn_SB2	:std_logic;
 signal	SINTM		:std_logic;
 signal	S2INTM		:std_logic;
-signal	SINTMf		:std_logic;
-signal	S2INTMf		:std_logic;
-signal	INT4f		:std_logic;
-signal	INTLf		:std_logic_vector(2 downto 0);
 signal	INTLr		:std_logic_vector(2 downto 0);
 
 signal	TXTen		:std_logic;
@@ -2144,6 +2682,19 @@ signal	sndFMLb,sndFMRb,sndPSG2b	:std_logic_vector(15 downto 0);	-- the YM2608's 
 signal	monosnd	:std_logic_vector(15 downto 0);
 signal	sndL,sndR	:std_logic_vector(15 downto 0);
 signal	sndLw,sndRw,sndCw	:std_logic_vector(17 downto 0);	-- sndCw: the part L and R share
+-- Savestates: the sound chips behind opn_ss (k1: the OPN, k2: the OPNA)
+signal	k1_rst,k1_cen,k1_csn,k1_wrn,k1_rdn,k1_hold,k1_wr,k1_busy,k1_sch,k1_irqn	:std_logic;
+signal	k2_rst,k2_cen,k2_csn,k2_wrn,k2_rdn,k2_hold,k2_wr,k2_busy,k2_sch,k2_irqn	:std_logic;
+signal	k1_din,k2_din	:std_logic_vector(7 downto 0);
+signal	k1_addr,k2_addr,k1_cop,k2_cop	:std_logic_vector(1 downto 0);
+signal	k1_cch,k2_cch	:std_logic_vector(2 downto 0);
+signal	k1_adr,k2_adr	:std_logic_vector(5 downto 0);
+signal	k1_wdata,k2_wdata,k1_rdata,k2_rdata	:std_logic_vector(63 downto 0);
+signal	ssrd_sb1,ssrd_sb2,ssrd_snd	:std_logic_vector(63 downto 0);
+signal	ssbusy_snd	:std_logic;
+signal	ssbusy_sb1,ssbusy_sb2,ssref_sb1,ssref_sb2,fzok_sb1,fzok_sb2	:std_logic;
+signal	mute_sb1,mute_sb2	:std_logic;		-- silence that chip (a restore, and 30 ms after)
+signal	sndFMq,sndPSGq	:std_logic_vector(15 downto 0);	-- the OPN's output after its mute
 signal	snddatL,usnddatL	:std_logic_vector(15 downto 0);
 signal	snddatR,usnddatR	:std_logic_vector(15 downto 0);
 signal	SB2_ADR		:std_logic_vector(1 downto 0);
@@ -2259,6 +2810,8 @@ begin
 	--The OSD settings come from hps_io on clk21m and are used on rclk on every clock.
 	--They cross in one handshake, sent again and again, so all of them change on the
 	--same rclk edge and a change on the OSD is never taken half done.
+	--A savestate keeps both sides (regions 412 and 416), the transfer on its way too. The
+	--settings may have changed since the save: the transfers after a load bring those of the OSD.
 	cfg_a<=pCoreConfig(4 downto 1) & pDip(9) & pDip(6 downto 4) & pDip(2 downto 0);
 	CFGX	:cdc_hs generic map(11,1) port map(
 		a_start	=>'1',
@@ -2273,7 +2826,15 @@ begin
 		b_data	=>cfg_r,
 		b_rdata	=>"0",
 		b_clk	=>rclk,
-		b_rstn	=>srstn
+		b_rstn	=>srstn,
+
+		HOLD	=>ss_hold,
+		REGA	=>cfga_reg,
+		DIRSetA	=>cfga_set,
+		DIRA	=>cfga_dir,
+		REGB	=>cfgb_reg,
+		DIRSetB	=>cfgb_set,
+		DIRB	=>cfgb_dir
 	);
 
 	MODE <=	cfg_r(1 downto 0);
@@ -2316,17 +2877,24 @@ begin
 
 	--The video timing changes only at reset. Both bits are sampled together and taken
 	--only when two samples agree, so a change of the OSD option is never taken half done.
+	--VT24 and VT15 are the timing the machine was reset into, so a savestate keeps them
+	--(region 404): the OSD may have been changed and the machine reset since the save.
 	process(rclk)begin
 		if(rclk' event and rclk='1')then
 			VTm<=cfg_r(10 downto 9);
 			VTm2<=VTm;
-			if(CPU_rstnr='0' and VTm=VTm2)then
+			if(topr_set='1')then
+				VT24<=topr_dir(13);
+				VT15<=topr_dir(14);
+			elsif(ss_hold='0' and CPU_rstnr='0' and VTm=VTm2)then
 				VT24<=VTm(1) or VTm(0);
 				VT15<=VTm(1);
 			end if;
 		end if;
 	end process;
 	pVideo24k<=VT24;
+	ss_cfgok<='1' when cfg_a(8 downto 0)=cfg_r(8 downto 0) else '0';
+	ss_fdeadr<=FDE_ADDRW;
 	T24<=VT24 and not VT15;
 
 	srstna<=plllocked;	--LOADER_DONE and 
@@ -2376,8 +2944,22 @@ begin
 		D		=>CPUDAT,
 		DOUT	=>CPUDAT_W,
 		CE_R	=>cpuce_r,
-		CE_F	=>cpuce_f
+		CE_F	=>cpuce_f,
+		BND		=>cpu_bnd,
+		REG		=>cpu_reg(83 downto 0),
+		REGX	=>cpu_regx,
+		DIRSet	=>cpu_set,
+		DIR		=>cpu_dir(83 downto 0),
+		DIRX	=>cpu_dirx,
+		RFA		=>cpu_rfa,
+		RFRD	=>cpu_rfrd,
+		RFWE	=>cpu_rfwe,
+		RFDI	=>cpu_rfdi,
+		RFDO	=>cpu_rfdo
 	);
+	-- NMI_n is '1' (below): OldNMI_n, NMI_s and NMICycle (REGX 47-45) are 1, 0 and 0 in every run (SS_CPU_MAIN)
+	cpu_reg(187 downto 84)<=cpu_regx(103 downto 48) & "100" & cpu_regx(44 downto 0);
+	cpu_dirx<=cpu_dir(187 downto 132) & "100" & cpu_dir(128 downto 84);
 
 	IORQ_n	<=IORQ_np	when BUSACK_n='1' else '1';
 	MREQ_n	<=MREQ_np	when BUSACK_n='1' else '1';
@@ -2392,29 +2974,35 @@ begin
 	--the step at which it sees them. The added latency is one rclk period.
 	process(rclk)begin
 		if(rclk' event and rclk='1')then
-			HRTCr<=HRTC;
-			VRTCr<=VRTC;
+			if(topr_set='1')then
+				HRTCr<=topr_dir(0);
+				VRTCr<=topr_dir(1);
+			elsif(ss_hold='0')then
+				HRTCr<=HRTC;
+				VRTCr<=VRTC;
+			end if;
 		end if;
 	end process;
 	--Port 40h below keeps the raw VRTC; this path gains one rclk cycle of latency.
 	VRTCi<=not VRTCr;
 
 	-- The interrupt controller runs on rclk with the CPU. The 8251, the 600Hz timer and
-	-- the sound chips run on clk21m, so each of their lines crosses as one bit. The two
-	-- sound lines are combined with their masks on clk21m first: synchronized apart, the
-	-- two could swap on the same clk21m edge and give a false falling edge. The lines
-	-- are registered on clk21m before they cross, as the combined line can glitch.
-	SINTMs	:cdc_sync2 port map(SINTM,SINTMf,clk21m);
-	S2INTMs	:cdc_sync2 port map(S2INTM,S2INTMf,clk21m);
-	INT4f<=(INTn_OPN or SINTMf) and (INTn_FM2 or S2INTMf);
-	process(clk21m)begin
-		if(clk21m' event and clk21m='1')then
-			INTLf<=INT4f & RTI & INT_COMRX;
-		end if;
-	end process;
-	INT0s	:cdc_sync2 port map(INTLf(0),INTLr(0),rclk);
-	INT2s	:cdc_sync2 port map(INTLf(1),INTLr(1),rclk);
-	INT4s	:cdc_sync2 port map(INTLf(2),INTLr(2),rclk);
+	-- the sound chips run on clk21m, so each of their lines crosses as one bit (intsync).
+	INTS	:intsync port map(
+		INTn_OPN	=>INTn_OPN,
+		INTn_FM2	=>INTn_FM2,
+		SINTM		=>SINTM,
+		S2INTM		=>S2INTM,
+		RTI			=>RTI,
+		INT_COMRX	=>INT_COMRX,
+		INTLr		=>INTLr,
+		clk21m		=>clk21m,
+		rclk		=>rclk,
+		HOLD		=>ss_hold,
+		REG			=>ints_reg,
+		DIRSet		=>ints_set,
+		DIR			=>ints_dir
+	);
 
 	INT0n<=not INTLr(0);
 	INT1n<=VRTCi;
@@ -2424,6 +3012,9 @@ begin
 	INT5n<='1';
 	INT6n<='1';
 	INT7n<='1';
+	-- the bits of the lines tied to '1' and the mask bits 3-7 hold one value in every run (SS_INTC)
+	intc_reg<=ss_fix(intc_regp,SS_INTC_FIXM,SS_INTC_FIXV);
+	intc_dirp<=ss_fix(intc_dir,SS_INTC_FIXM,SS_INTC_FIXV);
 
 	INT	:INTCONTS generic map(x"e4",x"e6")
 	port map(
@@ -2453,7 +3044,11 @@ begin
 	ce_f		=>cpuce_f,
 	clk			=>rclk,
 	rstn		=>CPU_rstnr,
-	rstnc		=>CPU_rstnr
+	rstnc		=>CPU_rstnr,
+	HOLD		=>ss_hold,
+	REG			=>intc_regp,
+	DIRSet		=>intc_set,
+	DIR			=>intc_dirp
 	);
 	
 	MMAP	:memorymaps generic map(RAMAWIDTH) port map(
@@ -2505,7 +3100,12 @@ begin
 
 	clk			=>rclk,
 	rstn		=>CPU_rstnr,
-	ce			=>cpuce_r
+	ce			=>cpuce_r,
+
+	HOLD		=>ss_hold,
+	REG			=>mmap_reg(28 downto 0),
+	DIRSet		=>mmap_set,
+	DIR			=>mmap_dir(28 downto 0)
 );
 
 
@@ -2590,7 +3190,12 @@ port map(
 	LASTDo2	=>LASTD2,
 
 	clk		=>rclk,
-	rstn	=>CPU_rstnr
+	rstn	=>CPU_rstnr,
+
+	HOLD	=>ss_hold,
+	REG		=>galu_reg,
+	DIRSet	=>galu_set,
+	DIR		=>galu_dir
 );
 	
 
@@ -2607,6 +3212,8 @@ port map(
 	FDE_ADDRW<=ADDR_FDEMU(RAMAWIDTH-1 downto 23) & FDE_ADDR(22 downto 0);
 	FEC_ADDRW<=ADDR_FDEMU(RAMAWIDTH-1 downto 23) & FEC_ADDR(22 downto 0);
 
+	--A save waits until the three bridges are idle. What it keeps of them is in region 432 (the
+	--clk21m side) and region 440 (the REQ synchronizers on rclk).
 	FDEB	:sdrbridge generic map(RAMAWIDTH,true) port map(
 		ADR		=>FDE_ADDRW,
 		RD		=>'0',
@@ -2623,10 +3230,15 @@ port map(
 		ACKRDAT	=>FDE_RRDAT,
 
 		clk		=>clk21m,
-		rstn	=>srstn21
+		rstn	=>srstn21,
+
+		HOLD	=>ss_hold,
+		REG		=>brg_reg(2*RAMAWIDTH+38 downto 0),
+		DIRSet	=>brg_set,
+		DIR		=>brg_dir(2*RAMAWIDTH+38 downto 0)
 	);
-	FDEREQs	:cdc_sync2 port map(FDE_REQ,FDE_REQr,rclk);
-	FDEACKs	:cdc_sync2 port map(FDE_ACK,FDE_ACKf,clk21m);
+	FDEREQs	:cdc_sync2 port map(FDE_REQ,FDE_REQr,rclk,ss_hold,brq_reg(1 downto 0),brq_set,brq_dir(1 downto 0));
+	FDEACKs	:cdc_sync2 port map(FDE_ACK,FDE_ACKf,clk21m,ss_hold,brg_reg(6*RAMAWIDTH+118 downto 6*RAMAWIDTH+117),brg_set,brg_dir(6*RAMAWIDTH+118 downto 6*RAMAWIDTH+117));
 
 	FECB	:sdrbridge generic map(RAMAWIDTH,false) port map(
 		ADR		=>FEC_ADDRW,
@@ -2644,10 +3256,15 @@ port map(
 		ACKRDAT	=>FEC_RRDAT,
 
 		clk		=>clk21m,
-		rstn	=>srstn21
+		rstn	=>srstn21,
+
+		HOLD	=>ss_hold,
+		REG		=>brg_reg(4*RAMAWIDTH+77 downto 2*RAMAWIDTH+39),
+		DIRSet	=>brg_set,
+		DIR		=>brg_dir(4*RAMAWIDTH+77 downto 2*RAMAWIDTH+39)
 	);
-	FECREQs	:cdc_sync2 port map(FEC_REQ,FEC_REQr,rclk);
-	FECACKs	:cdc_sync2 port map(FEC_ACK,FEC_ACKf,clk21m);
+	FECREQs	:cdc_sync2 port map(FEC_REQ,FEC_REQr,rclk,ss_hold,brq_reg(3 downto 2),brq_set,brq_dir(3 downto 2));
+	FECACKs	:cdc_sync2 port map(FEC_ACK,FEC_ACKf,clk21m,ss_hold,brg_reg(6*RAMAWIDTH+120 downto 6*RAMAWIDTH+119),brg_set,brg_dir(6*RAMAWIDTH+120 downto 6*RAMAWIDTH+119));
 	PCMADDRW<=ADDR_ADPCM(RAMAWIDTH-1 downto 18) & PCMADDR;
 
 	SNDB	:sdrbridge generic map(RAMAWIDTH,false) port map(
@@ -2666,12 +3283,17 @@ port map(
 		ACKRDAT	=>SND_RRDAT,
 
 		clk		=>clk21m,
-		rstn	=>srstn21
+		rstn	=>srstn21,
+
+		HOLD	=>ss_hold,
+		REG		=>brg_reg(6*RAMAWIDTH+116 downto 4*RAMAWIDTH+78),
+		DIRSet	=>brg_set,
+		DIR		=>brg_dir(6*RAMAWIDTH+116 downto 4*RAMAWIDTH+78)
 	);
 	PCMRDAT<=SND_RDAT(7 downto 0);
 	SND_RRDAT(15 downto 8)<=(others=>'0');
-	SNDREQs	:cdc_sync2 port map(SND_REQ,SND_REQr,rclk);
-	SNDACKs	:cdc_sync2 port map(SND_ACK,SND_ACKf,clk21m);
+	SNDREQs	:cdc_sync2 port map(SND_REQ,SND_REQr,rclk,ss_hold,brq_reg(5 downto 4),brq_set,brq_dir(5 downto 4));
+	SNDACKs	:cdc_sync2 port map(SND_ACK,SND_ACKf,clk21m,ss_hold,brg_reg(6*RAMAWIDTH+122 downto 6*RAMAWIDTH+121),brg_set,brg_dir(6*RAMAWIDTH+122 downto 6*RAMAWIDTH+121));
 
 	RAM	:SDRAMCde0cvDEMU2 generic map(RAMCAWIDTH,RAMAWIDTH,ramclk/1000,64000/8192)
 	port map(
@@ -2706,10 +3328,10 @@ port map(
 		SUBRD			=>'0',
 		SUBWAIT			=>open,
 		SUBCLK			=>subclkb,
-		SUBCE_R			=>subce_r,
-		SUBCE_F			=>subce_f,
-		CPUCE_R			=>cpuce_r,
-		CPUCE_F			=>cpuce_f,
+		SUBCE_R			=>subce_rg,
+		SUBCE_F			=>subce_fg,
+		CPUCE_R			=>cpuce_rg,
+		CPUCE_F			=>cpuce_fg,
 
 		ALURD0			=>GRDAT0,
 		ALURD1			=>GRDAT1,
@@ -2756,7 +3378,21 @@ port map(
 		CLOCKM			=>CPUMD,
 
 		memclk			=>rclk,
-		rstn			=>srstn
+		rstn			=>srstn,
+
+		HOLD			=>ss_hold,
+		REG				=>sdr_reg,
+		DIRSet			=>sdr_set,
+		DIR				=>sdr_dir,
+		SS_OK			=>ss_ok,
+		SS_QUIET		=>sdr_quiet,
+		SS_MREQ			=>ss_mreq,
+		SS_MWR			=>ss_mwr,
+		SS_MADR			=>ss_madr,
+		SS_MWDAT		=>ss_mwdat,
+		SS_MRDAT		=>ss_mrdat,
+		SS_MACK			=>ss_mack,
+		CLKCNT			=>ss_clkcount
 	);
 
 	-- The RAM is filled after the boot ROM download, as a real machine of the RAM
@@ -2776,7 +3412,11 @@ port map(
 
 		RELOK	=>RTC_RELOK,
 
-		clk		=>clk21m
+		clk		=>clk21m,
+
+		REG		=>topc_reg(39 downto 38),
+		DIRSet	=>topc_set,
+		DIR		=>topc_dir(39 downto 38)
 	);
 	FILLCMD	:cdc_hs generic map(2,1) port map(
 		a_start	=>RTC_START,
@@ -2811,7 +3451,11 @@ port map(
 		RTYPE	=>FILL_RTYPE,
 
 		clk		=>rclk,
-		rstn	=>srstn
+		rstn	=>srstn,
+
+		REG		=>mmap_reg(30 downto 29),
+		DIRSet	=>mmap_set,
+		DIR		=>mmap_dir(30 downto 29)
 	);
 	FILLDONEs	:cdc_sync2 port map(FILLDONE,FILLDONE21,clk21m);
 
@@ -2854,15 +3498,27 @@ port map(
 		WAITi	=>RAM_WAITi,
 
 		clk		=>rclk,
-		rstn	=>srstn
+		rstn	=>srstn,
+
+		HOLD	=>ss_hold,
+		REG		=>wrp_regp,
+		DIRSet	=>wrp_set,
+		DIR		=>wrp_dirp
 	);
+	-- No address of the map has bit 20 or 23 (SS_WRP): padr(20) and padr(23) carry and load 0
+	wrp_reg<=wrp_regp(RAMAWIDTH+34+20 downto 45) & '0' & wrp_regp(43 downto 42) & '0' & wrp_regp(40 downto 0);
+	wrp_dirp<=wrp_dir(RAMAWIDTH+34+20 downto 45) & '0' & wrp_dir(43 downto 42) & '0' & wrp_dir(40 downto 0);
 	-- loader_rstn<=CLR_rstn;
 	
 	-- The loader waits for the acknowledge on clk21m. RAM_WAIT is combinational:
 	-- register it on rclk before it crosses so a glitch can't be taken as the end.
 	process(rclk)begin
 		if(rclk' event and rclk='1')then
-			RAM_WAITr<=RAM_WAIT;
+			if(topr_set='1')then
+				RAM_WAITr<=topr_dir(2);
+			elsif(ss_hold='0')then
+				RAM_WAITr<=RAM_WAIT;
+			end if;
 		end if;
 	end process;
 	LDRACKs	:cdc_sync2 port map(RAM_WAITr,RAM_WAITf,clk21m);
@@ -2912,6 +3568,21 @@ port map(
 		end if;
 	end process;
 
+	-- Save and restore: ss_ctl freezes the machine only once its reset has been released for 255 rclk
+	-- (the synchronizing stages after CPU_rstnr, in the CPUs and the sound chips, are a few clocks
+	-- long), and not while the disk emulator is loading or writing back an image.
+	process(rclk)begin
+		if(rclk' event and rclk='1')then
+			if(CPU_rstnr='0')then
+				rstok_cnt<=0;
+			elsif(rstok_cnt<255)then
+				rstok_cnt<=rstok_cnt+1;
+			end if;
+		end if;
+	end process;
+	ss_rstok<='1' when rstok_cnt=255 else '0';
+	ss_dk(8)<=not EMUSSIDLE;
+
 	--In 24kHz and 15kHz timing the dot enable is 3 to 6 clocks apart, so the text RAM
 	--ports used by the CPU and by TRAMCONV take every clock instead.
 	TCROSS_ce<='1' when VT24='1' else vid_ce3;
@@ -2920,6 +3591,10 @@ port map(
 	--counts are set for this step rate.
 	process(rclk)begin
 		if(rclk' event and rclk='1')then
+		 if(topr_set='1')then
+			if(conv_integer(topr_dir(6 downto 3))>14)then tcnvcnt<=0; else tcnvcnt<=conv_integer(topr_dir(6 downto 3)); end if;	-- out of the count starts over
+			tcnv_ce<=topr_dir(7);
+		 elsif(ss_hold='0')then
 			if(tcnvcnt=14)then
 				tcnvcnt<=0;
 			else
@@ -2930,6 +3605,7 @@ port map(
 			else
 				tcnv_ce<='0';
 			end if;
+		 end if;
 		end if;
 	end process;
 
@@ -2937,7 +3613,7 @@ port map(
 	TCNV_V1S<=cV1S;
 	TCNV_CPUMD<=CPUMD;
 
-	TRAM	:TEXTRAM port map(
+	TRAM	:TEXTRAM generic map(DWIDTH=>8, MS_ID=>SS_MA_TRAM) port map(
 		address_a		=>TRAM_ADR,
 		address_b		=>TCNV_TADR,
 		clock			=>rclk,
@@ -2948,11 +3624,22 @@ port map(
 		wren_a			=>TRAM_CE and (not WR_n),
 		wren_b			=>'0',
 		q_a				=>IDAT_TRAM,
-		q_b				=>TCNV_TDAT
+		q_b				=>TCNV_TDAT,
+		HOLD			=>ss_hold,
+		REG				=>rma_reg(23 downto 0),
+		DIRSet			=>rma_set,
+		DIR				=>rma_dir(23 downto 0),
+		MS_REQ			=>ms_req,
+		MS_WR			=>ss_mwr,
+		MS_ADR			=>ss_madr(23 downto 0),
+		MS_WDAT			=>ss_mwdat,
+		MS_RDAT			=>ms_rdat_tram,
+		MS_ACK			=>ms_ack_tram,
+		MS_REL			=>ms_rel
 	);
 	
 
-	T2V	:TRAMCONV
+	T2V	:TRAMCONV generic map(MS_ID=>SS_MA_PBUF)
 	port map(
 	TVRMODE		=>TVRMODE,
 	TMODE		=>TCNV_V1S,
@@ -3020,10 +3707,22 @@ port map(
 	DU			=>TCNV_DU,
 	clk			=>rclk,
 	ce			=>tcnv_ce,
-	rstn		=>CPU_rstnr
+	rstn		=>CPU_rstnr,
+
+	HOLD		=>ss_hold,
+	REG			=>tcnv_reg,
+	DIRSet		=>tcnv_set,
+	DIR			=>tcnv_dir,
+	MS_REQ		=>ms_req,
+	MS_WR		=>ss_mwr,
+	MS_ADR		=>ss_madr(23 downto 0),
+	MS_WDAT		=>ss_mwdat,
+	MS_RDAT		=>ms_rdat_tcnv,
+	MS_ACK		=>ms_ack_tcnv,
+	MS_REL		=>ms_rel
 );
 	-- Two clocks to the CPU, as when TRAMCONV ran on clk21m.
-	BRQs	:cdc_sync2 port map(BUSRQ_nf,BUSRQ_n,rclk);
+	BRQs	:cdc_sync2 port map(BUSRQ_nf,BUSRQ_n,rclk,ss_hold,tsr_reg(1 downto 0),tsr_set,tsr_dir(1 downto 0));
 
 	-- V1S and N keep F000h- in main RAM (see memorymaps), so TRAMCONV always
 	-- writes the text VRAM there.
@@ -3037,7 +3736,7 @@ tmap	:trammaps generic map(RAMAWIDTH) port map(
 	RAM_ADR		=>VMAP_RADR
 );
 
-	TVRAM	:TEXTRAM generic map(9,14) port map(
+	TVRAM	:TEXTRAM generic map(DWIDTH=>9, AWIDTH=>14, MS_ID=>SS_MA_TVRAM) port map(
 		address_a		=>TVRAM_ADR,
 		address_b		=>CRTC_TADR,
 		clock			=>rclk,
@@ -3048,8 +3747,23 @@ tmap	:trammaps generic map(RAMAWIDTH) port map(
 		wren_a			=>TVRAM_WE,
 		wren_b			=>'0',
 		q_a				=>TVRAM_QA,
-		q_b				=>TRAM_TDAT
+		q_b				=>TRAM_TDAT,
+		HOLD			=>ss_hold,
+		REG				=>rma_reg(51 downto 24),
+		DIRSet			=>rma_set,
+		DIR				=>rma_dir(51 downto 24),
+		MS_REQ			=>ms_req,
+		MS_WR			=>ss_mwr,
+		MS_ADR			=>ss_madr(23 downto 0),
+		MS_WDAT			=>ss_mwdat,
+		MS_RDAT			=>ms_rdat_tvram,
+		MS_ACK			=>ms_ack_tvram,
+		MS_REL			=>ms_rel
 	);
+	-- the memory port: the areas answer only to their id, so the answers are ORed
+	ms_rel<=ss_reload or ss_replay;
+	ms_rdat<=ms_rdat_tram or ms_rdat_tvram or ms_rdat_subm or ms_rdat_tcnv;
+	ms_ack<=ms_ack_tram or ms_ack_tvram or ms_ack_subm or ms_ack_tcnv;
 	IDAT_TVRAM<=TVRAM_QA(7 downto 0);
 	
 	CREG	:CRTCREGS
@@ -3095,7 +3809,12 @@ port map(
 
 	clk		=>rclk,
 	rstn	=>CPU_rstnr,
-	ce		=>cpuce_f
+	ce		=>cpuce_f,
+
+	HOLD	=>ss_hold,
+	REG		=>creg_reg,
+	DIRSet	=>creg_set,
+	DIR		=>creg_dir
 );
 
 
@@ -3179,7 +3898,9 @@ port map(
 	-- held for the access, as for the sound ports.
 	process(rclk)begin
 		if(rclk' event and rclk='1')then
-			if(MREQ_n='1')then
+			if(topr_set='1')then
+				sb2m<=topr_dir(8);
+			elsif(ss_hold='0' and MREQ_n='1')then
 				sb2m<=cSB2r;
 			end if;
 		end if;
@@ -3213,28 +3934,39 @@ port map(
 	
 --	pMonDBus<=CPUDAT;
 
-	IOW10	:IO_WRS generic map(x"10")port map(CPUADR(7 downto 0),IORQ_n,WR_n,CPUDAT_W,open,open,open,open,C_DO,C_RTC(2),C_RTC(1),C_RTC(0),rclk,CPU_rstnr,cpuce_r);
+	IOW10	:IO_WRS generic map(x"10")port map(CPUADR(7 downto 0),IORQ_n,WR_n,CPUDAT_W,open,open,open,open,C_DO,C_RTC(2),C_RTC(1),C_RTC(0),rclk,CPU_rstnr,cpuce_r,
+		ss_hold,iol_reg(8 downto 0),iol_set,iol_dir(8 downto 0));
 	IOR30	:IO_RD generic map(x"30")port map(CPUADR(7 downto 0),IORQ_n,RD_n,IDAT_IOR30,IOR30_OE,'1','1','0','1',c20L,c40C,cBT,cN);
-	IOW30	:IO_WRS generic map(x"30")port map(CPUADR(7 downto 0),IORQ_n,WR_n,CPUDAT_W,open,open,BS(1),BS(0),MTON,CDS,COLORn,HMODE,rclk,CPU_rstnr,cpuce_r);
+	IOW30	:IO_WRS generic map(x"30")port map(CPUADR(7 downto 0),IORQ_n,WR_n,CPUDAT_W,open,open,BS(1),BS(0),MTON,CDS,COLORn,HMODE,rclk,CPU_rstnr,cpuce_r,
+		ss_hold,iol_reg(17 downto 9),iol_set,iol_dir(17 downto 9));
 	--Port 30h bits for the tape path outside.
 	cmt_mton<=MTON;
 	cmt_bs<=BS;
 	cmt_cds<=CDS;
-	DCDs	:cdc_sync2 port map(cmt_dcd,DCD,rclk);
+	DCDs	:cdc_sync2 port map(cmt_dcd,DCD,rclk,ss_hold,tsr_reg(3 downto 2),tsr_set,tsr_dir(3 downto 2));
 	IOR31	:IO_RD generic map(x"31")port map(CPUADR(7 downto 0),IORQ_n,RD_n,IDAT_IOR31,IOR31_OE,cVer,cHS,'1','1','1','0','0','1');
-	IOW31	:IO_WRS generic map(x"31")port map(CPUADR(7 downto 0),IORQ_n,WR_n,CPUDAT_W,open,open,TXT16,GCOLOR,GRAPHEN,RMODE,MMODE,L200,rclk,CPU_rstnr,cpuce_r);
-	IO32	:IO_RWS generic map(x"32")port map(CPUADR(7 downto 0),IORQ_n,RD_n,WR_n,CPUDAT_W,IDAT_IOR32,IOR32_OE,SINTM,open,PMODE,TMODE,open,open,EROMSEL1,EROMSEL0,rclk,CPU_rstnr,cpuce_r);
-	IO33	:IO_RWS generic map(x"33")port map(CPUADR(7 downto 0),IORQ_n,RD_n,WR_n,CPUDAT_W,IDAT_IOR33,IOR33_OE,open,open,open,open,open,open,open,open,rclk,CPU_rstnr,cpuce_r);
-	IOW34	:IO_WRS generic map(x"34")port map(CPUADR(7 downto 0),IORQ_n,WR_n,CPUDAT_W,open,ALU2(1),ALU1(1),ALU0(1),open,ALU2(0),ALU1(0),ALU0(0),rclk,CPU_rstnr,cpuce_r);
-	IOW35	:IO_WRS generic map(x"35")port map(CPUADR(7 downto 0),IORQ_n,WR_n,CPUDAT_W,GAM,open,GDM(1),GDM(0),open,PLN(2),PLN(1),PLN(0),rclk,CPU_rstnr,cpuce_r);
+	IOW31	:IO_WRS generic map(x"31")port map(CPUADR(7 downto 0),IORQ_n,WR_n,CPUDAT_W,open,open,TXT16,GCOLOR,GRAPHEN,RMODE,MMODE,L200,rclk,CPU_rstnr,cpuce_r,
+		ss_hold,iol_reg(26 downto 18),iol_set,iol_dir(26 downto 18));
+	IO32	:IO_RWS generic map(x"32")port map(CPUADR(7 downto 0),IORQ_n,RD_n,WR_n,CPUDAT_W,IDAT_IOR32,IOR32_OE,SINTM,open,PMODE,TMODE,open,open,EROMSEL1,EROMSEL0,rclk,CPU_rstnr,cpuce_r,
+		ss_hold,iol_reg(43 downto 27),iol_set,iol_dir(43 downto 27));
+	IO33	:IO_RWS generic map(x"33")port map(CPUADR(7 downto 0),IORQ_n,RD_n,WR_n,CPUDAT_W,IDAT_IOR33,IOR33_OE,open,open,open,open,open,open,open,open,rclk,CPU_rstnr,cpuce_r,
+		ss_hold,iol_reg(60 downto 44),iol_set,iol_dir(60 downto 44));
+	IOW34	:IO_WRS generic map(x"34")port map(CPUADR(7 downto 0),IORQ_n,WR_n,CPUDAT_W,open,ALU2(1),ALU1(1),ALU0(1),open,ALU2(0),ALU1(0),ALU0(0),rclk,CPU_rstnr,cpuce_r,
+		ss_hold,iol_reg(69 downto 61),iol_set,iol_dir(69 downto 61));
+	IOW35	:IO_WRS generic map(x"35")port map(CPUADR(7 downto 0),IORQ_n,WR_n,CPUDAT_W,GAM,open,GDM(1),GDM(0),open,PLN(2),PLN(1),PLN(0),rclk,CPU_rstnr,cpuce_r,
+		ss_hold,iol_reg(78 downto 70),iol_set,iol_dir(78 downto 70));
 	--A PC-8801FH has no port 38h, so writes to it are ignored.
 	TVRMODE<='0';
 	IOR40	:IO_RD generic map(x"40")port map(CPUADR(7 downto 0),IORQ_n,RD_n,IDAT_IOR40,IOR40_OE,'1','1',VRTC,CDI,cDisk,DCD,VT15,'1');
-	IOW40	:IO_WRS generic map(x"40")port map(CPUADR(7 downto 0),IORQ_n,WR_n,CPUDAT_W,sing,pStr,beepen,GHSM,open,CCK,CSTB,open,rclk,CPU_rstnr,cpuce_r);
+	IOW40	:IO_WRS generic map(x"40")port map(CPUADR(7 downto 0),IORQ_n,WR_n,CPUDAT_W,sing,pStr,beepen,GHSM,open,CCK,CSTB,open,rclk,CPU_rstnr,cpuce_r,
+		ss_hold,iol_reg(87 downto 79),iol_set,iol_dir(87 downto 79));
 	IOR6e	:IO_RD generic map(x"6e")port map(CPUADR(7 downto 0),IORQ_n,RD_n,IDAT_IOR6e,IOR6e_OE,not CPUMD,'0','0','1','0','0','0','0');
-	IOW53	:IO_WRS generic map(x"53")port map(CPUADR(7 downto 0),IORQ_n,WR_n,CPUDAT_W,open,open,open,open,GxDS(2),GxDS(1),GxDS(0),TEXTDS,rclk,CPU_rstnr,cpuce_r);
-	IOWaa	:IO_WRS generic map(x"aa")port map(CPUADR(7 downto 0),IORQ_n,WR_n,CPUDAT_W,S2INTM,open,open,open,open,open,open,open,rclk,CPU_rstnr,cpuce_r);
-	TDREG	:TDMAREGS generic map(x"64",x"65",x"68") port map(CPUADR(7 downto 0),IORQ_n,WR_n,CPUDAT_W,TRAMTOP,TRAMLEN,TDMAEN,rclk,CPU_rstnr,cpuce_r,RD_n,IDAT_DMA,DMA_OE,TDMA_REQ,TDMA_LEN,TDMA_NXA,TDMA_NXR,TDMA_RLA,TDMA_RLR,TDMA_OK,TDMA_WE,TDMA_CF,TDMA_PD,TDMA_SPL,TDMA_SPM,TDMA_SPX,TDMA_SPA,TDMA_RSA,TDMA_ROW);
+	IOW53	:IO_WRS generic map(x"53")port map(CPUADR(7 downto 0),IORQ_n,WR_n,CPUDAT_W,open,open,open,open,GxDS(2),GxDS(1),GxDS(0),TEXTDS,rclk,CPU_rstnr,cpuce_r,
+		ss_hold,iol_reg(96 downto 88),iol_set,iol_dir(96 downto 88));
+	IOWaa	:IO_WRS generic map(x"aa")port map(CPUADR(7 downto 0),IORQ_n,WR_n,CPUDAT_W,S2INTM,open,open,open,open,open,open,open,rclk,CPU_rstnr,cpuce_r,
+		ss_hold,iol_reg(105 downto 97),iol_set,iol_dir(105 downto 97));
+	TDREG	:TDMAREGS generic map(x"64",x"65",x"68") port map(CPUADR(7 downto 0),IORQ_n,WR_n,CPUDAT_W,TRAMTOP,TRAMLEN,TDMAEN,rclk,CPU_rstnr,cpuce_r,RD_n,IDAT_DMA,DMA_OE,TDMA_REQ,TDMA_LEN,TDMA_NXA,TDMA_NXR,TDMA_RLA,TDMA_RLR,TDMA_OK,TDMA_WE,TDMA_CF,TDMA_PD,TDMA_SPL,TDMA_SPM,TDMA_SPX,TDMA_SPA,TDMA_RSA,TDMA_ROW,
+		ss_hold,tdma_reg,tdma_set,tdma_dir);
 	pStrA<=pStr;
 	pStrB<=pStr;
 	
@@ -3243,11 +3975,23 @@ port map(
 	-- The main CPU sees the lines from the sub CPU's 8255 eight rclk cycles
 	-- (about 105 ns) late. At 8MHz this matches the handshake timing measured
 	-- on a FH (5 to 12 cycles do); at 4MHz the timing does not change.
+	-- Save and restore: a save freezes only on an edge after which the line holds one value
+	-- (s2m_still, in ss_fzbnd), and the line shifts on while frozen, where the 8255 does not move.
+	-- So it is not saved: frozen, it stays that value, and after a load it fills with the lines of
+	-- the restored 8255 before the machine runs on (ss_ctl takes more than 8 rclk after the last word).
+	SUB_S2Mi<=SUB_RXS2M & SUB_TXS2M & SUB_HTS2M & SUB_HRS2M;
 	process(rclk)begin
 		if(rclk' event and rclk='1')then
-			SUB_S2Mdl<=SUB_S2Mdl(24*7-1 downto 0) & SUB_RXS2M & SUB_TXS2M & SUB_HTS2M & SUB_HRS2M;
+			SUB_S2Mdl<=SUB_S2Mdl(24*7-1 downto 0) & SUB_S2Mi;
+			if(SUB_S2Mi/=SUB_S2Mdl(23 downto 0))then
+				s2m_cnt<=0;
+			elsif(s2m_cnt/=7)then
+				s2m_cnt<=s2m_cnt+1;
+			end if;
 		end if;
 	end process;
+	-- the lines are the same now as on the 7 edges before (s2m_cnt counts those up to the last edge)
+	s2m_still<='1' when SUB_S2Mi=SUB_S2Mdl(23 downto 0) and s2m_cnt>=6 else '0';
 	SUB_RXS2Md<=SUB_S2Mdl(24*8-1 downto 24*8-8);
 	SUB_TXS2Md<=SUB_S2Mdl(24*8-9 downto 24*8-16);
 	SUB_HTS2Md<=SUB_S2Mdl(24*8-17 downto 24*8-20);
@@ -3278,7 +4022,12 @@ port map(
 		
 		clk		=>rclk,
 		rstn	=>CPU_rstnr,
-		ce		=>cpuce_r
+		ce		=>cpuce_r,
+
+		HOLD	=>ss_hold,
+		REG		=>ppim_reg,
+		DIRSet	=>ppim_set,
+		DIR		=>ppim_dir
 	);
 
 	KNJ1	:KANJIROM generic map(x"e8") port map(
@@ -3294,6 +4043,12 @@ port map(
 		clk		=>rclk,
 		rstn	=>CPU_rstnr,
 		ce		=>cpuce_r
+,
+
+		HOLD	=>ss_hold,
+		REG		=>knj_reg(15 downto 0),
+		DIRSet	=>knj_set,
+		DIR		=>knj_dir(15 downto 0)
 	);
 
 	KNJ2	:KANJIROM generic map(x"ec") port map(
@@ -3309,6 +4064,12 @@ port map(
 		clk		=>rclk,
 		rstn	=>CPU_rstnr,
 		ce		=>cpuce_r
+,
+
+		HOLD	=>ss_hold,
+		REG		=>knj_reg(31 downto 16),
+		DIRSet	=>knj_set,
+		DIR		=>knj_dir(31 downto 16)
 	);
 
 
@@ -3320,7 +4081,10 @@ port map(
 	-- ones held for the access (sb2c, sbnc), as for the port (MP) and the chip it reaches.
 	process(rclk)begin
 		if(rclk' event and rclk='1')then
-			if(IORQ_n='1')then
+			if(topr_set='1')then
+				sb2c<=topr_dir(9);
+				sbnc<=topr_dir(10);
+			elsif(ss_hold='0' and IORQ_n='1')then
 				sb2c<=cSB2r;
 				sbnc<=cSBNr;
 			end if;
@@ -3330,7 +4094,8 @@ port map(
 				'1' when sb2c='0' and sbnc='0' and CPUADR(7 downto 3)&CPUADR(1)="101010" else
 				'0';
 	MP_FMSEL<=FMWSEL when USE_OPN=5 else '0';
-	FMW		:FMWAIT port map(FMWSEL,IORQ_n,RD_n,WR_n,CPUMD,IO_WAIT,rclk,cpuce_f,CPU_rstnr);
+	FMW		:FMWAIT port map(FMWSEL,IORQ_n,RD_n,WR_n,CPUMD,IO_WAIT,rclk,cpuce_f,CPU_rstnr,
+		ss_hold,wt_reg(1 downto 0),wt_set,wt_dir(1 downto 0));
 	-- One wait state on every opcode fetch in V1S and N at 4MHz, as measured on a real FH.
 	V1S4M<='1' when cV1S='1' and CPUMD='0' else '0';
 	WAIT_other<=not WAIT_nb;
@@ -3338,14 +4103,18 @@ port map(
 	-- real FH. They are put in WAIT_nb as for SDRAM, so the other waits count
 	-- them or come after them.
 	TRWSEL<='1' when TRAM_CE='1' and (RD_n='0' or WR_n='0') else '0';
-	TRW		:TRAMWAIT port map(TRWSEL,RD_n,M1_n,CPUMD,cHS,TRAM_WAITn,rclk,cpuce_f,CPU_rstnr);
+	TRW		:TRAMWAIT port map(TRWSEL,RD_n,M1_n,CPUMD,cHS,TRAM_WAITn,rclk,cpuce_f,CPU_rstnr,
+		ss_hold,wt_reg(4 downto 2),wt_set,wt_dir(4 downto 2));
 	-- Wait states on the kanji ROM ports, as measured on a real FH: 2 at 8MHz.
 	KNJWSEL<=KANJI1RD or KANJI2RD;
-	KNJW	:KNJWAIT port map(KNJWSEL,CPUMD,KNJ_WAITn,rclk,cpuce_f,CPU_rstnr);
+	KNJW	:KNJWAIT port map(KNJWSEL,CPUMD,KNJ_WAITn,rclk,cpuce_f,CPU_rstnr,
+		ss_hold,wt_reg(7 downto 5),wt_set,wt_dir(7 downto 5));
 	-- Reads of the dictionary ROM, as measured on a MA2: one wait state more
 	-- than a main RAM read at 8MHz (2 in all), none at 4MHz.
-	JISW	:KNJWAIT generic map(2) port map(JISYO_RD,CPUMD,JIS_WAITn,rclk,cpuce_f,CPU_rstnr);
-	M1W		:M1WAIT port map(M1_n,MREQ_n,WAIT_other,V1S4M,M1_WAITn,rclk,cpuce_f,CPU_rstnr);
+	JISW	:KNJWAIT generic map(2) port map(JISYO_RD,CPUMD,JIS_WAITn,rclk,cpuce_f,CPU_rstnr,
+		ss_hold,wt_reg(106 downto 104),wt_set,wt_dir(106 downto 104));
+	M1W		:M1WAIT port map(M1_n,MREQ_n,WAIT_other,V1S4M,M1_WAITn,rclk,cpuce_f,CPU_rstnr,
+		ss_hold,wt_reg(8 downto 8),wt_set,wt_dir(8 downto 8));
 	-- Wait states on graphic VRAM reads and writes, as measured on a real FH:
 	-- V1H and V2, and V1S when the ALU is in use or in the high-speed mode.
 	GVSEL<='1' when RAM_CE='1' and CPUADR(15 downto 14)="11" and GWME='0' and JISYO_RD='0' and (RD_n='0' or WR_n='0') else '0';
@@ -3365,8 +4134,10 @@ port map(
 	-- In 24kHz timing, V1H and V2 hold writes back while the screen is drawn,
 	-- as measured on a real FH (GVWQ).
 	GVQEN<='1' when T24='1' and cHS='1' and GRAPHEN='1' else '0';
-	GVWQ0	:GVWQ port map(GVSEL,WR_n,CPUMD,GVQEN,GVQWAIT,HRTCr,VRTCr,rclk,cpuce_f,CPU_rstnr);
-	GVW		:GVWAIT port map(GVSEL,GV_M1W,CPUMD,GVEN,GV_WAITn,rclk,cpuce_f,CPU_rstnr,GVRET,GVQWAIT,VT15,T24,LOWRES,HRTCr);
+	GVWQ0	:GVWQ port map(GVSEL,WR_n,CPUMD,GVQEN,GVQWAIT,HRTCr,VRTCr,rclk,cpuce_f,CPU_rstnr,
+		ss_hold,wt_reg(59 downto 24),wt_set,wt_dir(59 downto 24));
+	GVW		:GVWAIT port map(GVSEL,GV_M1W,CPUMD,GVEN,GV_WAITn,rclk,cpuce_f,CPU_rstnr,GVRET,GVQWAIT,VT15,T24,LOWRES,HRTCr,
+		ss_hold,wt_reg(103 downto 60),wt_set,wt_dir(103 downto 60));
 	-- V1S and N stop the CPU while graphic VRAM is selected for direct access
 	-- (5Ch-5Eh) and the graphic screen is being displayed, except in a window
 	-- at the head of each line, as measured on a MA2. The CPU is stopped by its
@@ -3378,13 +4149,19 @@ port map(
 	BUSSEL<='1' when (MREQ_n='0' or IORQ_n='0') and (RD_n='0' or WR_n='0' or M1_n='0') else '0';	-- (M1_n: an interrupt acknowledge)
 	process(rclk)begin
 		if(rclk' event and rclk='1')then
-			BUSSELr<=BUSSEL;
-			if(GVSTRsel='0')then
-				GVARM<='0';
-			elsif((BUSSEL='1' and BUSSELr='0') or BUSACK_n='0')then
-				GVARM<='1';
+			if(topr_set='1')then
+				BUSSELr<=topr_dir(11);
+				GVARM<=topr_dir(12);
+				GVHLD<='0';
+			elsif(ss_hold='0')then
+				BUSSELr<=BUSSEL;
+				if(GVSTRsel='0')then
+					GVARM<='0';
+				elsif((BUSSEL='1' and BUSSELr='0') or BUSACK_n='0')then
+					GVARM<='1';
+				end if;
+				GVHLD<=GVARM and GVSTR and not GVWIN;
 			end if;
-			GVHLD<=GVARM and GVSTR and not GVWIN;
 		end if;
 	end process;
 	BUSRQ_nc<=BUSRQ_n and not GVHLD;
@@ -3392,10 +4169,15 @@ port map(
 	-- of 15kHz, so there the 15kHz window opens on every second line, from the
 	-- first displayed one. With a short horizontal retrace a MA2 does not stop
 	-- the CPU at all.
+	-- Savestates: GVHLD and the registers of the window (pHRTC to GVWIN) are held, as a load that is refused
+	-- goes on from anywhere, but not saved. A save is taken in the vertical retrace with HRTC low (ss_vwin),
+	-- where GVSTR is low: GVHLD is 0, and nothing reads the window until the retrace ends, and the next HRTC
+	-- before that sets all of it again.
 	GVWLEN<=404 when T24='1' and CPUMD='0' else 405 when T24='1' else 933 when CPUMD='0' else 932;
 	GVWSHL<=534 when T24='1' else 1124 when VT15='1' else 0;
 	process(rclk)begin
 		if(rclk' event and rclk='1')then
+		 if(ss_hold='0')then
 			pHRTC<=HRTCr;
 			if(VT24='1' or VRTCr='1')then
 				GVWALT<='0';
@@ -3419,6 +4201,7 @@ port map(
 			else
 				GVWIN<='0';
 			end if;
+		 end if;
 		end if;
 	end process;
 	-- Gives the 8MHz memory wait of a real FH to posted writes, which SDRAM
@@ -3427,11 +4210,14 @@ port map(
 	PWSEL<='1' when RAM_POST='1' and RAM_CE='1' and WR_n='0' else '0';
 	MEMEN<=PWSEL and CPUMD;
 	M1_HOLD<=not M1_WAITn;
-	MEMW	:MEMWAIT port map(MEMSEL,WAIT_other,M1_HOLD,MEMEN,MEM_WAITn,rclk,cpuce_f,CPU_rstnr);
+	MEMW	:MEMWAIT port map(MEMSEL,WAIT_other,M1_HOLD,MEMEN,MEM_WAITn,rclk,cpuce_f,CPU_rstnr,
+		ss_hold,wt_reg(10 downto 9),wt_set,wt_dir(10 downto 9));
 	-- Wait states on graphic VRAM reads and writes in V1S and N with direct
 	-- access, as measured on a real FH and a MA2. GVWAIT above covers the ALU.
 	GVSEN<='1' when cV1S='1' and GVAM='0' and GHSMv='0' else '0';
-	GVSW	:GVSWAIT port map(GVSEL,GV_other,CPUMD,GVSTR,GVSEN,GVS_WAITn,rclk,cpuce_f,CPU_rstnr,T24);
+	GVSW	:GVSWAIT port map(GVSEL,GV_other,CPUMD,GVSTR,GVSEN,GVS_WAITn,rclk,cpuce_f,CPU_rstnr,T24,
+		ss_hold,wt_reg(19 downto 11),wt_set,wt_dir(19 downto 11));
+	wt_reg(23 downto 20)<=(others=>'0');	-- (BUSWAIT's before upstream #292)
 	
 	process(rclk,srstn)begin
 		if(srstn='0')then
@@ -3525,7 +4311,12 @@ port map(
 	SETZ		=>CRTC_SETZ,
 	SETOK		=>CRTC_SETOK,
 	TSET		=>CRTC_TSET,
-	TLINE		=>CRTC_TLINE
+	TLINE		=>CRTC_TLINE,
+
+	SS_HOLD		=>ss_hold,
+	SS_REG		=>crt_reg,
+	SS_DIRSet	=>crt_set,
+	SS_DIR		=>crt_dir
 	);
 
 	vidR8<=vidR3 & vidR3 & vidR3(2 downto 1);
@@ -3555,8 +4346,8 @@ port map(
 	CRTC_CURE<=	CURE;
 	
 	-- The RTC finds the edges of STB and CCK on clk21m: bring both in first.
-	RTCSTBs	:cdc_sync2 port map(CSTB,CSTB21,clk21m);
-	RTCCKs	:cdc_sync2 port map(CCK,CCK21,clk21m);
+	RTCSTBs	:cdc_sync2 port map(CSTB,CSTB21,clk21m,ss_hold,tsc_reg(1 downto 0),tsc_set,tsc_dir(1 downto 0));
+	RTCCKs	:cdc_sync2 port map(CCK,CCK21,clk21m,ss_hold,tsc_reg(3 downto 2),tsc_set,tsc_dir(3 downto 2));
 	U_RTC	:rtc4990MiSTer generic map(SYSCLK_HZ,x"00") port map(
 		DCLK	=>CCK21,
 		DIN		=>C_DO,
@@ -3569,7 +4360,12 @@ port map(
 		RTCIN	=>sysrtc,
 
 		sclk	=>clk21m,
-		rstn	=>srstn21
+		rstn	=>srstn21,
+
+		HOLD	=>ss_hold,
+		REG		=>rtc_reg,
+		DIRSet	=>rtc_set,
+		DIR		=>rtc_dir
 	);
 	-- DOUT selects among clk21m registers and can glitch when the selection changes,
 	-- so register it on clk21m before it crosses to rclk.
@@ -3578,18 +4374,24 @@ port map(
 			CDIf<=CDIo;
 		end if;
 	end process;
-	CDIs	:cdc_sync2 port map(CDIf,CDI,rclk);
+	CDIs	:cdc_sync2 port map(CDIf,CDI,rclk,ss_hold,tsr_reg(5 downto 4),tsr_set,tsr_dir(5 downto 4));
 
 	PCLKG	:unchchata port map(not pjoya(1),pclk,rclk,srstn,cpuce_r);
 	
-	TIMP600	:sftclk generic map(SYSCLK_HZ,600,1) port map("0",RTI,clk21m,srstn21);
+	--The 600Hz timer and the 8251 clock divider (COMB) keep their phase in a savestate
+	--(region 420): the CPU sees both, through the interrupt and the bit timing.
+	TIMP600	:sftclk generic map(SYSCLK_HZ,600,1) port map("0",RTI,clk21m,srstn21,
+		ss_hold,timp_reg,topc_set,timp_dir);
+	-- with sel "0" its selcounter (bit 25) is 0 in every run (SS_TOPC)
+	topc_reg(25 downto 0)<='0' & timp_reg(24 downto 0);
+	timp_dir<='0' & topc_dir(24 downto 0);
 	
 	-- The fill writes the sub CPU RAM through the same port while the sub CPU is in
 	-- reset (CPU_rstn waits for the fill).
 	SUBM_ADR<=ADDR_SUBRAM(RAMAWIDTH-1 downto 16) & "01" & FILL_SADR when FILL_SWR='1' else SUBADR;
 	SUBM_WDAT<=FILL_SWDAT when FILL_SWR='1' else SUBWDAT;
 	SUBM_WR<=FILL_SWR or SUBWR;
-	SUBM	:SUBMEM generic map(RAMAWIDTH) port map(
+	SUBM	:SUBMEM generic map(RAMAWIDTH, SS_MA_SUBRAM) port map(
 		ADR		=>SUBM_ADR,
 		WR		=>SUBM_WR,
 		WDAT	=>SUBM_WDAT,
@@ -3599,7 +4401,18 @@ port map(
 		LDDAT	=>LOADER_WDAT,
 		LDWR	=>SUBROMWR,
 
-		clk		=>rclk
+		clk		=>rclk,
+		HOLD	=>ss_hold,
+		REG		=>rma_reg(80 downto 52),
+		DIRSet	=>rma_set,
+		DIR		=>rma_dir(80 downto 52),
+		MS_REQ	=>ms_req,
+		MS_WR	=>ss_mwr,
+		MS_ADR	=>ss_madr(23 downto 0),
+		MS_WDAT	=>ss_mwdat,
+		MS_RDAT	=>ms_rdat_subm,
+		MS_ACK	=>ms_ack_subm,
+		MS_REL	=>ms_rel
 	);
 	SUBWAIT<='0';
 
@@ -3629,6 +4442,7 @@ port map(
 		mist_mounted	=>mist_mounted,
 		mist_readonly	=>mist_readonly,
 		mist_imgsize	=>mist_imgsize,
+		mist_held		=>mist_held,
 
 		mist_lba			=>mist_lba,
 		mist_rd			=>mist_rd,
@@ -3669,7 +4483,36 @@ port map(
 		pclk			=>emuclk,
 		vclk			=>gclk,
 		srstn			=>srstn21,
-		rstn			=>CPU_rstn
+		rstn			=>CPU_rstn,
+		SS_BND			=>sub_bnd,
+		SS_REG			=>sub_reg,
+		SS_DIRSet		=>sub_set,
+		SS_DIR			=>sub_dir,
+		SS_RFA			=>sub_rfa,
+		SS_RFRD			=>sub_rfrd,
+		SS_RFWE			=>sub_rfwe,
+		SS_RFDI			=>sub_rfdi,
+		SS_RFDO			=>sub_rfdo,
+		SS_HOLD			=>ss_hold,
+		SS_PPI_REG		=>ppis_reg,
+		SS_PPI_DIRSet	=>ppis_set,
+		SS_PPI_DIR		=>ppis_dir,
+		SS_RS_REG		=>subr_reg,
+		SS_RS_DIRSet	=>subr_set,
+		SS_RS_DIR		=>subr_dir,
+		SS_CS_REG		=>subc_reg,
+		SS_CS_DIRSet	=>subc_set,
+		SS_CS_DIR		=>subc_dir,
+		SS_FD_REG		=>fdc_reg,
+		SS_FD_DIRSet	=>fdc_set,
+		SS_FD_DIR		=>fdc_dir,
+		SS_FD_IDLE		=>FDCSSIDLE,
+		SS_DE_REG		=>demu_reg,
+		SS_DE_DIRSet	=>demu_set,
+		SS_DE_DIR		=>demu_dir,
+		SS_DE_IDLE		=>EMUSSIDLE,
+		SS_DE_DK		=>ss_dk(7 downto 0),
+		SS_DE_SIG		=>ss_dsig
 	);
 
 	process(rclk)begin
@@ -3678,14 +4521,20 @@ port map(
 		end if;
 	end process;
 	
--- The mouse uses the strobe on clk21m: bring it in first.
-MSTBs	:cdc_sync2 port map(pStr,pStr21,clk21m);
+-- The mouse uses the strobe on clk21m: bring it in first. Both keep their state in a
+-- savestate (region 452).
+MSTBs	:cdc_sync2 port map(pStr,pStr21,clk21m,ss_hold,mou_reg(67 downto 66),mou_set,mou_dir(67 downto 66));
 busmouse	:ps2mouse port map(
 	clk		=> clk21m,
 	reset	=> not CPU_rstn,
 	strobe	=> pStr21,
 	data	=> mdata,
-	ps2_mouse	=> ps2_mouse
+	ps2_mouse	=> ps2_mouse,
+	HOLD	=> ss_hold,
+	REL		=> ss_replay,
+	REG		=> mou_reg(65 downto 0),
+	DIRSet	=> mou_set,
+	DIR		=> mou_dir(65 downto 0)
 );
 
 OPNS	:sftgen generic map(2) port map(2,OPNsft,clk21m,srstn21);	--22.222/2=11.111MHz
@@ -3924,18 +4773,72 @@ end process;
 
 		-- 44h status remnant: 125 ms (2371652 clk21m), restarted by a 44h read within 10 ms (189732)
 		-- bus remnant: bit 5 fades 60 ms (1138393) and the other bits 4.0 s (75892857) after the last write
-		FMSB1: JT03 generic map (rd_hold=>2371652, rd_refresh=>189732, bus_hold=>75892857, bus_hold5=>1138393) port map (
-			rst		=>not CPU_rstn,
+		-- Savestates: each chip sits behind opn_ss, which keeps a copy of the writes and
+		-- puts the chip back on a restore; its irq_n and mute hold the chip's lines while
+		-- the machine is restored
+		SS1: opn_ss generic map(OPNA=>0, SS_BASE=>conv_std_logic_vector(SS_OPN,10)) port map(
 			clk		=>clk21m,
+			rst		=>not CPU_rstn,
 			cen		=>cen_opn,
-			din		=>FM_WDAT,
-			addr	=>SB1_ADR,
-			cs_n	=>SB1_WRn and SB1_RDn,
-			wr_n	=>SB1_WRn,
-			rd_n	=>SB1_RDn,
+			cen_off	=>cSB2,
+			cpu_din	=>FM_WDAT,
+			cpu_addr=>'0' & SB1_ADR,
+			cpu_cs_n=>SB1_WRn and SB1_RDn,
+			cpu_wr_n=>SB1_WRn,
+			cpu_rd_n=>SB1_RDn,
+			irq_n	=>INTn_SB1,
+			mute	=>mute_sb1,
+			fz_ok	=>fzok_sb1,
+			refuse	=>ssref_sb1,
+			ss_hold	=>ss_hold,
+			ss_adr	=>ss_adr,
+			ss_wdata=>ss_wdata,
+			ss_wr	=>ss_wr,
+			ss_wdef	=>ss_wdef,
+			ss_replay=>ss_replay,
+			ss_rdata=>ssrd_sb1,
+			ss_busy	=>ssbusy_sb1,
+			c_rst	=>k1_rst,
+			c_cen	=>k1_cen,
+			c_din	=>k1_din,
+			c_addr	=>k1_addr,
+			c_cs_n	=>k1_csn,
+			c_wr_n	=>k1_wrn,
+			c_rd_n	=>k1_rdn,
+			c_hold	=>k1_hold,
+			c_adr	=>k1_adr,
+			c_wr	=>k1_wr,
+			c_wdata	=>k1_wdata,
+			c_rdata	=>k1_rdata,
+			c_busy	=>k1_busy,
+			c_cur_ch=>k1_cch,
+			c_cur_op=>k1_cop,
+			c_sch	=>k1_sch,
+			c_irq_n	=>k1_irqn
+		);
+
+		FMSB1: JT03 generic map (rd_hold=>2371652, rd_refresh=>189732, bus_hold=>75892857, bus_hold5=>1138393) port map (
+			rst		=>k1_rst,
+			clk		=>clk21m,
+			cen		=>k1_cen,
+			din		=>k1_din,
+			addr	=>k1_addr(0),
+			cs_n	=>k1_csn,
+			wr_n	=>k1_wrn,
+			rd_n	=>k1_rdn,
+
+			ss_hold	=>k1_hold,
+			ss_adr	=>k1_adr,
+			ss_wr	=>k1_wr,
+			ss_wdata=>k1_wdata,
+			ss_rdata=>k1_rdata,
+			ss_busy_chip=>k1_busy,
+			ss_cur_ch=>k1_cch,
+			ss_cur_op=>k1_cop,
+			ss_sch	=>k1_sch,
 
 			dout	=>IDAT_SB1,
-			irq_n	=>INTn_SB1,
+			irq_n	=>k1_irqn,
 
 			IOA_in	=>"1111" & pJoy(3 downto 0),
 			IOB_in	=>"111111" & pJoy(5 downto 4),
@@ -3959,18 +4862,69 @@ end process;
 
 		-- 44h status remnant: 110 ms (2087054 clk21m)
 		-- bus remnant: fades 0.85 s (16127232) after the last write; 47h follows the register selected at 46h
-		FMSB2: JTOPNA generic map (rd_hold=>2087054, rd_refresh=>0, bus_hold=>16127232, read_bus_hi=>1) port map (
+		SS2: opn_ss generic map(OPNA=>1, SS_BASE=>conv_std_logic_vector(SS_OPNA,10)) port map(
+			clk		=>clk21m,
 			rst		=>not CPU_rstn,
-			clk		=>clk21m, 
 			cen		=>cen_opna,
-			din		=>FM_WDAT,
-			addr	=>SB2_ADR,
-			cs_n	=>SB2_CEn,
-			wr_n	=>SB2_WRn,
-			rd_n	=>SB2_RDn,
+			cen_off	=>'0',
+			cpu_din	=>FM_WDAT,
+			cpu_addr=>SB2_ADR,
+			cpu_cs_n=>SB2_CEn,
+			cpu_wr_n=>SB2_WRn,
+			cpu_rd_n=>SB2_RDn,
+			irq_n	=>INTn_SB2,
+			mute	=>mute_sb2,
+			fz_ok	=>fzok_sb2,
+			refuse	=>ssref_sb2,
+			ss_hold	=>ss_hold,
+			ss_adr	=>ss_adr,
+			ss_wdata=>ss_wdata,
+			ss_wr	=>ss_wr,
+			ss_wdef	=>ss_wdef,
+			ss_replay=>ss_replay,
+			ss_rdata=>ssrd_sb2,
+			ss_busy	=>ssbusy_sb2,
+			c_rst	=>k2_rst,
+			c_cen	=>k2_cen,
+			c_din	=>k2_din,
+			c_addr	=>k2_addr,
+			c_cs_n	=>k2_csn,
+			c_wr_n	=>k2_wrn,
+			c_rd_n	=>k2_rdn,
+			c_hold	=>k2_hold,
+			c_adr	=>k2_adr,
+			c_wr	=>k2_wr,
+			c_wdata	=>k2_wdata,
+			c_rdata	=>k2_rdata,
+			c_busy	=>k2_busy,
+			c_cur_ch=>k2_cch,
+			c_cur_op=>k2_cop,
+			c_sch	=>k2_sch,
+			c_irq_n	=>k2_irqn
+		);
+
+		FMSB2: JTOPNA generic map (rd_hold=>2087054, rd_refresh=>0, bus_hold=>16127232, read_bus_hi=>1) port map (
+			rst		=>k2_rst,
+			clk		=>clk21m, 
+			cen		=>k2_cen,
+			din		=>k2_din,
+			addr	=>k2_addr,
+			cs_n	=>k2_csn,
+			wr_n	=>k2_wrn,
+			rd_n	=>k2_rdn,
+
+			ss_hold	=>k2_hold,
+			ss_adr	=>k2_adr,
+			ss_wr	=>k2_wr,
+			ss_wdata=>k2_wdata,
+			ss_rdata=>k2_rdata,
+			ss_busy_chip=>k2_busy,
+			ss_cur_ch=>k2_cch,
+			ss_cur_op=>k2_cop,
+			ss_sch	=>k2_sch,
 
 			dout	=>IDAT_SB2,
-			irq_n	=>INTn_SB2,
+			irq_n	=>k2_irqn,
 
 			IOA_in	=>"1111" & pJoy(3 downto 0),
 			IOB_in	=>"111111" & pJoy(5 downto 4),
@@ -3996,12 +4950,20 @@ end process;
 		sndPSG2(1 downto 0)<="00";
 
 		--Sum in 18 bits and saturate to 16 (the 16-bit sum wrapped around)
-		sndFMLb <= (others=>'0') when cSBN='1' else sndFML;
-		sndFMRb <= (others=>'0') when cSBN='1' else sndFMR;
-		sndPSG2b <= (others=>'0') when cSBN='1' else sndPSG2;
-		sndCw <= (sndFM(15)&sndFM(15)&sndFM) + ("00"&sndPSG) + ("00"&sndPSG2b);
+		--Savestates: each chip is silenced on its own (the other chip and the beep go on)
+		sndFMq <= (others=>'0') when mute_sb1='1' else sndFM;
+		sndPSGq <= (others=>'0') when mute_sb1='1' else sndPSG;
+		sndFMLb <= (others=>'0') when cSBN='1' or mute_sb2='1' else sndFML;
+		sndFMRb <= (others=>'0') when cSBN='1' or mute_sb2='1' else sndFMR;
+		sndPSG2b <= (others=>'0') when cSBN='1' or mute_sb2='1' else sndPSG2;
+		sndCw <= (sndFMq(15)&sndFMq(15)&sndFMq) + ("00"&sndPSGq) + ("00"&sndPSG2b);
 		sndLw <= sndCw + (sndFMLb(15)&sndFMLb(15)&sndFMLb);
 		sndRw <= sndCw + (sndFMRb(15)&sndFMRb(15)&sndFMRb);
+
+		ssrd_snd <= ssrd_sb1 or ssrd_sb2;
+		ssbusy_snd <= ssbusy_sb1 or ssbusy_sb2;
+		ss_refuse <= ssref_sb1 or ssref_sb2;
+		ss_fzsnd <= fzok_sb1 and fzok_sb2;
 		sndL <= x"7fff" when sndLw(17)='0' and sndLw(16 downto 15)/="00" else x"8000" when sndLw(17)='1' and sndLw(16 downto 15)/="11" else sndLw(15 downto 0);
 		sndR <= x"7fff" when sndRw(17)='0' and sndRw(16 downto 15)/="00" else x"8000" when sndRw(17)='1' and sndRw(16 downto 15)/="11" else sndRw(15 downto 0);
 
@@ -4009,6 +4971,117 @@ end process;
 		sndmixR	:average generic map(16) port map(sndR,BEEPsnd,snddatR);
 			
 	end generate;
+	noDualFM	:if USE_OPN/=5 generate
+		-- Savestates: only the two chips behind opn_ss can be saved
+		ssrd_snd <= (others=>'0');
+		ssbusy_snd <= '0';
+		ss_refuse <= '1';
+		ss_fzsnd <= '1';
+	end generate;
+	-- Savestates: the parts saved as one vector (ss_vec), the clock enables of the CPUs held
+	-- while frozen, and what ss_ctl decides the freeze on
+	-- ss_fzce is taken before the hold: on the edge the freeze is decided on, ss_hold is still 0
+	cpuce_r<=cpuce_rg and not ss_hold;
+	cpuce_f<=cpuce_fg and not ss_hold;
+	subce_r<=subce_rg and not ss_hold;
+	subce_f<=subce_fg and not ss_hold;
+	ss_fzce<=cpuce_rg or cpuce_fg or subce_rg or subce_fg;
+	-- the video side is saved only in a window of the vertical retrace (ss_vwin)
+	ss_fzbnd<=cpu_bnd and sub_bnd and s2m_still and ss_vwinok;
+	-- (a bridge's REG: BUSY is bit 1, ADRb, the address last taken, bits RAMAWIDTH+38 to 39)
+	-- the disk side (the FDC, the emulated drives, and the FDE and FEC bridges idle and asked for
+	-- nothing): a load keeps the images and the track buffer, so it waits for this only. A save also
+	-- waits for the SDRAM engine and the ADPCM bridge
+	dsk_quiet<='1' when FDCSSIDLE='1' and brg_reg(1)='0' and brg_reg(2*RAMAWIDTH+40)='0' and
+		FDE_WR='0' and FDE_ADDRW=brg_reg(RAMAWIDTH+38 downto 39) and FEC_RD='0' and FEC_WR='0' else '0';
+	ss_fzdisk<=dsk_quiet;
+	ss_fzidle<='1' when dsk_quiet='1' and sdr_quiet='1' and brg_reg(4*RAMAWIDTH+79)='0' and PCMRD='0' and PCMWR='0' else '0';
+
+	-- the video side: the bits its save window fixes are not in the words (ss_vwin, SS_*_KEEP)
+	SSVW	:ss_vwin port map(
+		VT24	=>VT24,
+		TSET	=>CRTC_TSET,
+		DMWE	=>TDMA_WE,
+		DMPD	=>TDMA_PD,
+		DMREQ	=>TDMA_REQ,
+		WIN		=>ss_vwinok,
+		CRT_REG	=>crt_reg,
+		CRT_CREG	=>crt_creg,
+		CRT_CDIR	=>crt_cdir,
+		CRT_DIR	=>crt_dir,
+		TCNV_REG	=>tcnv_reg,
+		TCNV_CREG	=>tcnv_creg,
+		TCNV_CDIR	=>tcnv_cdir,
+		TCNV_DIR	=>tcnv_dir,
+		TDMA_REG	=>tdma_reg,
+		TDMA_CREG	=>tdma_creg,
+		TDMA_CDIR	=>tdma_cdir,
+		TDMA_DIR	=>tdma_dir,
+		TOPR_REG	=>topr_reg,
+		TOPR_CREG	=>topr_creg,
+		TOPR_CDIR	=>topr_cdir,
+		TOPR_DIR	=>topr_dir,
+		TSR_REG	=>tsr_reg,
+		TSR_CREG	=>tsr_creg,
+		TSR_CDIR	=>tsr_cdir,
+		TSR_DIR	=>tsr_dir);
+	SSV_CPU	:ss_vec generic map(188,SS_CPU_MAIN,x"0002") port map(rclk,ss_adr,ss_wdata,ss_wr,ss_wdef,ssrd_cpu,cpu_reg,cpu_dir,cpu_set);
+	SSV_SUB	:ss_vec generic map(188,SS_CPU_SUB,x"0002") port map(rclk,ss_adr,ss_wdata,ss_wr,ss_wdef,ssrd_sub,sub_reg,sub_dir,sub_set);
+	-- (the register files: the last 4 words of the CPUs' regions)
+	SSF_CPU	:ss_t80rf generic map(SS_CPU_MAIN+4) port map(rclk,ss_adr,ss_wdata,ss_wr,ss_wdef,ss_hold,ssrd_cpurf,cpu_rfa,cpu_rfrd,cpu_rfwe,cpu_rfdi,cpu_rfdo);
+	SSF_SUB	:ss_t80rf generic map(SS_CPU_SUB+4) port map(rclk,ss_adr,ss_wdata,ss_wr,ss_wdef,ss_hold,ssrd_subrf,sub_rfa,sub_rfrd,sub_rfwe,sub_rfdi,sub_rfdo);
+	SSV_INTC:ss_vec generic map(71,SS_INTC) port map(rclk,ss_adr,ss_wdata,ss_wr,ss_wdef,ssrd_intc,intc_reg,intc_dir,intc_set);
+	SSV_US	:ss_vec generic map(140,SS_USART,x"0003") port map(clk21m,ss_adr,ss_wdata,ss_wr,ss_wdef,ssrd_us,us_reg,us_dir,us_set);
+	SSV_RTC	:ss_vec generic map(68,SS_RTC) port map(clk21m,ss_adr,ss_wdata,ss_wr,ss_wdef,ssrd_rtc,rtc_reg,rtc_dir,rtc_set);
+	SSV_INTS:ss_vec generic map(13,SS_INTS) port map(clk21m,ss_adr,ss_wdata,ss_wr,ss_wdef,ssrd_ints,ints_reg,ints_dir,ints_set);
+	SSV_CRT	:ss_vec generic map(SS_CRT_N,SS_CRT,x"0009") port map(rclk,ss_adr,ss_wdata,ss_wr,ss_wdef,ssrd_crt,crt_creg,crt_cdir,crt_set);
+	SSV_CREG:ss_vec generic map(113,SS_CREG,x"0005") port map(rclk,ss_adr,ss_wdata,ss_wr,ss_wdef,ssrd_creg,creg_reg,creg_dir,creg_set);
+	SSV_TDMA:ss_vec generic map(SS_TDMA_N,SS_TDMA,x"0005") port map(rclk,ss_adr,ss_wdata,ss_wr,ss_wdef,ssrd_tdma,tdma_creg,tdma_cdir,tdma_set);
+	SSV_GALU:ss_vec generic map(24,SS_GALU) port map(rclk,ss_adr,ss_wdata,ss_wr,ss_wdef,ssrd_galu,galu_reg,galu_dir,galu_set);
+	SSV_TCNV:ss_vec generic map(SS_TCNV_N,SS_TCNV,x"000A") port map(rclk,ss_adr,ss_wdata,ss_wr,ss_wdef,ssrd_tcnv,tcnv_creg,tcnv_cdir,tcnv_set);
+	SSV_PPIM:ss_vec generic map(61,SS_PPIM) port map(rclk,ss_adr,ss_wdata,ss_wr,ss_wdef,ssrd_ppim,ppim_reg,ppim_dir,ppim_set);
+	SSV_PPIS:ss_vec generic map(61,SS_PPIS) port map(rclk,ss_adr,ss_wdata,ss_wr,ss_wdef,ssrd_ppis,ppis_reg,ppis_dir,ppis_set);
+	SSV_WT	:ss_vec generic map(107,SS_WAIT,x"0004") port map(rclk,ss_adr,ss_wdata,ss_wr,ss_wdef,ssrd_wt,wt_reg,wt_dir,wt_set);
+	SSV_IOL	:ss_vec generic map(106,SS_IOL) port map(rclk,ss_adr,ss_wdata,ss_wr,ss_wdef,ssrd_iol,iol_reg,iol_dir,iol_set);
+	SSV_MMAP:ss_vec generic map(31,SS_MMAP,x"0002") port map(rclk,ss_adr,ss_wdata,ss_wr,ss_wdef,ssrd_mmap,mmap_reg,mmap_dir,mmap_set);
+	SSV_KNJ	:ss_vec generic map(32,SS_KNJ) port map(rclk,ss_adr,ss_wdata,ss_wr,ss_wdef,ssrd_knj,knj_reg,knj_dir,knj_set);
+	topr_reg<=VT15 & VT24 & GVARM & BUSSELr & sbnc & sb2c & sb2m & tcnv_ce & conv_std_logic_vector(tcnvcnt,4) & RAM_WAITr & VRTCr & HRTCr;
+	SSV_TOPR:ss_vec generic map(SS_TOPR_N,SS_TOPR,x"0004") port map(rclk,ss_adr,ss_wdata,ss_wr,ss_wdef,ssrd_topr,topr_creg,topr_cdir,topr_set);
+	SSV_CFGA:ss_vec generic map(18,SS_CFGA) port map(clk21m,ss_adr,ss_wdata,ss_wr,ss_wdef,ssrd_cfga,cfga_reg,cfga_dir,cfga_set);
+	SSV_CFGB:ss_vec generic map(19,SS_CFGB) port map(rclk,ss_adr,ss_wdata,ss_wr,ss_wdef,ssrd_cfgb,cfgb_reg,cfgb_dir,cfgb_set);
+	SSV_TOPC:ss_vec generic map(40,SS_TOPC,x"0002") port map(clk21m,ss_adr,ss_wdata,ss_wr,ss_wdef,ssrd_topc,topc_reg,topc_dir,topc_set);
+	-- (only the bits of SS_SDR_KEEP and SS_BRG_KEEP are saved: a save waits for them to be quiet)
+	sdr_creg<=ss_pack(sdr_reg,SS_SDR_KEEP(409 downto 0),SS_SDR_N);
+	sdr_dir<=ss_unpack(sdr_cdir,SS_SDR_KEEP(409 downto 0),sdr_idle,410);
+	SSV_SDR	:ss_vec generic map(SS_SDR_N,SS_SDR,x"0003") port map(rclk,ss_adr,ss_wdata,ss_wr,ss_wdef,ssrd_sdr,sdr_creg,sdr_cdir,sdr_set);
+	brg_creg<=ss_pack(brg_reg,SS_BRG_KEEP(266 downto 0),SS_BRG_N);
+	brg_dir<=ss_unpack(brg_cdir,SS_BRG_KEEP(266 downto 0),(266 downto 0=>'0'),267);
+	SSV_BRG	:ss_vec generic map(SS_BRG_N,SS_BRG,x"0002") port map(clk21m,ss_adr,ss_wdata,ss_wr,ss_wdef,ssrd_brg,brg_creg,brg_cdir,brg_set);
+	SSV_BRQ	:ss_vec generic map(6,SS_BRQ) port map(rclk,ss_adr,ss_wdata,ss_wr,ss_wdef,ssrd_brq,brq_reg,brq_dir,brq_set);
+	SSV_TSR	:ss_vec generic map(SS_TSR_N,SS_TSR,x"0002") port map(rclk,ss_adr,ss_wdata,ss_wr,ss_wdef,ssrd_tsr,tsr_creg,tsr_cdir,tsr_set);
+	SSV_TSC	:ss_vec generic map(4,SS_TSC) port map(clk21m,ss_adr,ss_wdata,ss_wr,ss_wdef,ssrd_tsc,tsc_reg,tsc_dir,tsc_set);
+	SSV_MOU	:ss_vec generic map(68,SS_MOU) port map(clk21m,ss_adr,ss_wdata,ss_wr,ss_wdef,ssrd_mou,mou_reg,mou_dir,mou_set);
+	SSV_RMA	:ss_vec generic map(81,SS_RMA,x"0002") port map(rclk,ss_adr,ss_wdata,ss_wr,ss_wdef,ssrd_rma,rma_reg,rma_dir,rma_set);
+	SSV_SUBR:ss_vec generic map(68,SS_SUBR) port map(rclk,ss_adr,ss_wdata,ss_wr,ss_wdef,ssrd_subr,subr_reg,subr_dir,subr_set);
+	SSV_SUBC:ss_vec generic map(SS_SUBC_N,SS_SUBC,x"0005") port map(clk21m,ss_adr,ss_wdata,ss_wr,ss_wdef,ssrd_subc,subc_creg,subc_cdir,subc_set);
+	subc_creg<=ss_pack(subc_reg,SS_SUBC_KEEP,SS_SUBC_N);
+	subc_dir<=ss_load_a(ss_unpack(subc_cdir,SS_SUBC_KEEP,SS_SUBC_IDLE,198),subc_reg,SS_SUBC_LOAD);
+	-- SS_FDC_KEEP, SS_DEMU_KEEP and SS_SUBC_KEEP leave out the bits of integer registers above their range. How
+	-- wide those ranges are follows from SYSCLK, FDC_timing (BR_300_D, WR_WIDTH) and the generic maps on the way down
+	-- (SUBunitsMiSTer, FDCs, diskemu_mister, FDemu, FDtiming): a change there that widens a range needs them again.
+	fdc_creg<=ss_pack(fdc_reg,SS_FDC_KEEP,SS_FDC_N);
+	fdc_dir<=ss_unpack(fdc_cdir,SS_FDC_KEEP,SS_FDC_IDLE,1956);
+	SSV_FDC	:ss_vec generic map(SS_FDC_N,SS_FDC,x"000C") port map(clk21m,ss_adr,ss_wdata,ss_wr,ss_wdef,ssrd_fdc,fdc_creg,fdc_cdir,fdc_set);
+	-- (only the bits of SS_DEMU_KEEP are saved, and a load writes only those of SS_DEMU_LOAD, the drive
+	-- mechanics: the rest keep their value, as the images do: ss_index_pkg.vhd)
+	demu_creg<=ss_pack(demu_reg,SS_DEMU_KEEP(4126 downto 0),SS_DEMU_N);
+	demu_dir<=ss_load_a(ss_unpack(demu_cdir,SS_DEMU_KEEP(4126 downto 0),SS_DEMU_IDLE(4126 downto 0),4127),demu_reg,SS_DEMU_LOAD(4126 downto 0));
+	SSV_DEMU	:ss_vec generic map(SS_DEMU_N,SS_DEMU,x"000E") port map(clk21m,ss_adr,ss_wdata,ss_wr,ss_wdef,ssrd_demu,demu_creg,demu_cdir,demu_set);
+	SSV_WRP	:ss_vec generic map(RAMAWIDTH+34+21,SS_WRP) port map(rclk,ss_adr,ss_wdata,ss_wr,ss_wdef,ssrd_wrp,wrp_reg,wrp_dir,wrp_set);
+
+	ss_rdata_r <= ssrd_cpu or ssrd_sub or ssrd_cpurf or ssrd_subrf or ssrd_intc or ssrd_crt or ssrd_creg or ssrd_tdma or ssrd_galu or ssrd_tcnv or ssrd_ppim or ssrd_ppis or ssrd_wt or ssrd_iol or ssrd_mmap or ssrd_knj or ssrd_wrp or ssrd_topr or ssrd_cfgb or ssrd_sdr or ssrd_brq or ssrd_tsr or ssrd_rma or ssrd_subr;
+	ss_rdata_c <= ssrd_snd or ssrd_us or ssrd_rtc or ssrd_ints or ssrd_cfga or ssrd_topc or ssrd_brg or ssrd_tsc or ssrd_mou or ssrd_subc or ssrd_fdc or ssrd_demu;
+	ss_busy <= ssbusy_snd;
 
 	pJoyA<=(others=>'Z');
 	pJoyB<=(others=>'Z');
@@ -4054,6 +5127,8 @@ end process;
 		FM2_RDn	=>SB2_RDn,
 		FM2_ADR	=>SB2_ADR,
 		FM2_RDAT=>IDAT_SB2,
+		PBUSY	=>ss_fzpbusy,
+		PACC	=>ss_fzpacc,
 
 		fclk	=>clk21m,
 		frstn	=>CPU_rstn
@@ -4063,10 +5138,11 @@ end process;
 	COM_vDIV<=	conv_std_logic_vector(CMT_DIV_600,11)  when cmt_clk_sel="01" and COM_MODE_BAUD="10" else
 				conv_std_logic_vector(CMT_DIV_1200,11) when cmt_clk_sel="10" and COM_MODE_BAUD="10" else
 				conv_std_logic_vector(COM_DIV,11);
-	COMB	:clkdiv generic map(11) port map(COM_vDIV,COM_clk,clk21m,srstn21);
+	COMB	:clkdiv generic map(11) port map(COM_vDIV,COM_clk,clk21m,srstn21,
+		ss_hold,topc_reg(37 downto 26),topc_set,topc_dir(37 downto 26));
 	cmt_mode<=COM_MODE_BAUD & COM_MODE_CLEN & COM_MODE_PEN & COM_MODE_PEV & COM_MODE_STOP;
 	
-	USART	:e8251 port map(
+	USART	:e8251 generic map(ONECLK=>true) port map(	-- TxCn and RxCn are both COM_clk
 		WRn		=>COM_WRn,
 		RDn		=>COM_RDn,
 		C_Dn	=>COM_C_Dn,
@@ -4097,7 +5173,12 @@ end process;
 		RxCn	=>COM_clk,
 		
 		clk		=>clk21m,
-		rstn	=>CPU_rstn
+		rstn	=>CPU_rstn,
+
+		HOLD	=>ss_hold,
+		REG		=>us_reg,
+		DIRSet	=>us_set,
+		DIR		=>us_dir
 	);
 
 	process(clk21m,srstn21)begin
