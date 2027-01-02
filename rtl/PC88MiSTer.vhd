@@ -1084,7 +1084,13 @@ port(
 	strobe	:in std_logic;
 	data	:out std_logic_vector(5 downto 0);
 
-	ps2_mouse	:in std_logic_vector(24 downto 0)
+	ps2_mouse	:in std_logic_vector(24 downto 0);
+
+	HOLD	:in std_logic	:='0';
+	REL		:in std_logic	:='0';
+	REG		:out std_logic_vector(65 downto 0);
+	DIRSet	:in std_logic	:='0';
+	DIR		:in std_logic_vector(65 downto 0)	:=(others=>'0')
 );
 end component;
 

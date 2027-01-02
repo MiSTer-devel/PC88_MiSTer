@@ -79,7 +79,10 @@ module cmt_t88w #(
 	// at once rather than continuing with missing data.
 	output reg        overrun,
 	// Not in the middle of a record. A copy cut here ends on a record boundary.
-	output            idle
+	output            idle,
+	// HOLD is 1 while the machine is saved or loaded: every register keeps its value, so the
+	// tape pauses and goes on afterwards. The tape itself is not in the save.
+	input             HOLD
 );
 
 localparam int PAW = $clog2(PAY_MAX);          // body address width
@@ -157,8 +160,8 @@ reg [2:0] st = S_OFF;
 // Read address: the current byte, or the next one on the clock it is taken.
 wire [PAW:0] rd_sel = (st == S_PAY && dout_valid && dout_ack) ? eptr + 1'd1 : eptr;
 
-always @(posedge clk) if (pay_we) pay[pay_wa] <= pay_wd;
-always @(posedge clk) pay_q <= pay[{ebank, rd_sel[PAW-1:0]}];
+always @(posedge clk) if (!HOLD && pay_we) pay[pay_wa] <= pay_wd;
+always @(posedge clk) if (!HOLD) pay_q <= pay[{ebank, rd_sel[PAW-1:0]}];
 
 wire [15:0] hdl = 16'(32'(elen) + 12);   // DATA: len (12 + body); elen is the body length
 always @* begin
@@ -203,6 +206,7 @@ assign idle = (st == S_WAIT) || (st == S_OFF);
 wire [31:0] dlen_t = 32'(dp_len) * 32'(tpb);
 
 always @(posedge clk) begin
+	if (!HOLD) begin
 	// Order matters: (1) the fill side sets what to queue, (2) the output side
 	// takes, (3) the two are reconciled into the *_pend flags.
 	reg          data_set,  mark_set;
@@ -448,6 +452,7 @@ always @(posedge clk) begin
 			st   <= S_OFF;
 			dout_valid <= 1'b0;
 		end
+	end
 	end
 end
 

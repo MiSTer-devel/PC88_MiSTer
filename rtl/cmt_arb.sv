@@ -50,7 +50,11 @@ module cmt_arb (
 
 	// so the shared write strobes reach only the current owner
 	output       own_disk,
-	output       own_tape
+	output       own_tape,
+	// HOLD is 1 while the machine is saved or loaded: every register keeps its value, so the
+	// tape pauses and goes on afterwards. The tape itself is not in the save. HOLD goes up only
+	// with no SD transfer under way.
+	input             HOLD
 );
 
 // OWN_DRAIN: a tape transfer was out when reset came; its response is taken and dropped.
@@ -94,6 +98,7 @@ wire req_out = (|host_rd) | (|host_wr);
 // A requester holds its request until the acknowledgement rises.
 
 always @(posedge clk) begin
+	if (!HOLD) begin
 	ack_d <= (|host_ack);
 	if (req_out || (|host_ack)) sent <= 1'b1;
 	else if (ack_d)             sent <= 1'b0;
@@ -133,6 +138,7 @@ always @(posedge clk) begin
 		end
 		default: owner <= OWN_NONE;
 		endcase
+	end
 	end
 end
 endmodule

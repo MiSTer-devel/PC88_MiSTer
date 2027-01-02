@@ -95,18 +95,28 @@ entity T80a_ce is
 		CE_F		: in std_logic;
 		-- '1' in the first T of an M1 (not an INT acknowledge, not while the
 		-- bus is released). This includes the M1 after a DD/FD/ED/CB prefix,
-		-- an NMI acknowledge and the M1s of HALT. The state read from REG and
-		-- REGX while it is '1' is enough to resume there: load it with DIRSet
-		-- and go on with the next CE_R or CE_F. DIRSet loads both DIR and DIRX
-		-- (DIRX left at 0 is not a valid state). Keep CE_R and CE_F at '0' on
-		-- the clock DIRSet is '1', and give DIRSet only when the CPU is out of
-		-- reset, i.e. after a CE_R after RESET_n went '1'.
+		-- an NMI acknowledge and the M1s of HALT. The state read from REG,
+		-- REGX and the register file (RFDO) while it is '1' is enough to resume
+		-- there: load it with DIRSet and RFWE and go on with the next CE_R or
+		-- CE_F. This is for Mode 0 (a Z80), with NMI_n held at '1' while the CPU
+		-- is stopped (the NMI edge is taken without CE). DIRSet loads both DIR
+		-- and DIRX (DIRX left at 0 is not a valid state). Keep CE_R and CE_F at
+		-- '0' while DIRSet or RFWE is '1', and after the last of them for the
+		-- clocks PC88.sdc gives to the paths inside the CPU. Give DIRSet only when the CPU is
+		-- out of reset, i.e. after a CE_R after RESET_n went '1'.
 		BND			: out std_logic;
-		REG			: out std_logic_vector(211 downto 0);
+		REG			: out std_logic_vector(83 downto 0);
 		REGX		: out std_logic_vector(103 downto 0);	-- IORQ_n_i, Req_Inhibit, WR_n_i, MREQ, RD, Wait_s, DI_Reg, DO, then REGX of T80
 		DIRSet		: in std_logic := '0';
-		DIR			: in std_logic_vector(211 downto 0) := (others => '0');
-		DIRX		: in std_logic_vector(103 downto 0) := (others => '0')
+		DIR			: in std_logic_vector(83 downto 0) := (others => '0');
+		DIRX		: in std_logic_vector(103 downto 0) := (others => '0');
+		-- the register file, not in REG: read and written a pair at a time while CE_R and
+		-- CE_F are '0' (RFA, RFRD, RFWE, RFDI, RFDO of T80)
+		RFA			: in std_logic_vector(2 downto 0) := "000";
+		RFRD		: in std_logic := '0';
+		RFWE		: in std_logic := '0';
+		RFDI		: in std_logic_vector(15 downto 0) := (others => '0');
+		RFDO		: out std_logic_vector(15 downto 0)
 	);
 end T80a_ce;
 
@@ -197,7 +207,12 @@ begin
 			DIR => DIR,
 			DIRXSet => DIRSet,
 			REGX => REGX(81 downto 0),
-			DIRX => DIRX(89 downto 0));
+			DIRX => DIRX(89 downto 0),
+			RFA => RFA,
+			RFRD => RFRD,
+			RFWE => RFWE,
+			RFDI => RFDI,
+			RFDO => RFDO);
 
 	process (CLK_n)
 	begin

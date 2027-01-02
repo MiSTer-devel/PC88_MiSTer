@@ -24,11 +24,12 @@ port(
 	--Save and restore of the serial side. While HOLD is '1' every register here keeps its
 	--value whatever the inputs do; read REG then, and DIRSet loads DIR back. DIR is meant
 	--to be a value read from REG; load it while HOLD is '1' (with HOLD at '0' the time is
-	--written at once: from the loaded TXSFT when Clat is 010, from RTCIN when SYSINI is
-	--'1'). Use them with
+	--written at once from RTCIN when SYSINI is '1'). Use them with
 	--rstn at '1': rstn wins over both (CMDSFT and lDCLK, which have no reset, aside). The
 	--time in rtcbody is neither held nor saved: the clock keeps running, as the real one
-	--does, but the serial side does not write it while HOLD is '1'.
+	--does, but the serial side does not write it while HOLD is '1'. After a DIRSet a restored
+	--time-set command does not write it either, until the CPU strobes in a new command (it
+	--would set the clock to the time of the save).
 	--REG(51 downto 0): TXSFT; (55 downto 52): CMDSFT; (58 downto 56): Clat; 59: S_Pn;
 	--  60: sDCLK; 61: lDCLK; 62: sDIN; 63: sSTB; 64: STBe; 65: SYSINI; (67 downto 66): the
 	--  start-up state (0 to 2; REG never gives 3, and DIR takes 3 as 2)
@@ -40,6 +41,9 @@ port(
 end rtc4990MiSTer;
 
 architecture MAIN of rtc4990MiSTer is
+signal	ssts	:std_logic;	--after a DIRSet: a time-set command does not write until a new command is strobed in
+signal	stbe_live	:std_logic;	--stb_low a clock ago: STBe, a clock after STB, was made by a strobe the CPU gave
+signal	stb_low	:std_logic;	--STB was seen low since the last DIRSet (a strobe high at the DIRSet is not new)
 signal	YEH		:std_logic_vector(3 downto 0);
 signal	YEL		:std_logic_vector(3 downto 0);
 signal	MON		:std_logic_vector(3 downto 0);
@@ -257,7 +261,35 @@ begin
 	SECLWD	<=RXDAT( 3 downto  0) when SYSINI='0' else SECLID;
 	
 	SYS_SET<='1' when (Clat="010") else '0';
-	TIMESET<=(SYS_SET or SYSINI) and not HOLD;	--not while held: DIRSet may pass through other values
+	TIMESET<=((SYS_SET and not ssts) or SYSINI) and not HOLD;	--not while held: DIRSet may pass through other values.
+	--ssts stops only the time-set command (it writes the restored TXSFT); SYSINI writes the live time from RTCIN
+
+	--ssts goes down on the clock Clat takes the new command, so that the old one never writes
+	process(sclk,rstn)begin
+		if(rstn='0')then
+			ssts<='0';
+			stbe_live<='0';
+			stb_low<='1';
+		elsif(sclk' event and sclk='1')then
+			if(DIRSet='1')then
+				stb_low<='0';	--a restored sSTB may not match STB: a strobe counts only after STB was seen low
+			elsif(STB='0' and HOLD='0')then
+				stb_low<='1';
+			end if;
+			if(HOLD='1' and DIRSet='0')then
+				stbe_live<=stbe_live;	--held with STBe
+			elsif(DIRSet='0' and stb_low='1')then	--a level, from then on; ssts below goes down on the clock Clat takes a command
+				stbe_live<='1';
+			else
+				stbe_live<='0';
+			end if;
+			if(DIRSet='1')then
+				ssts<='1';
+			elsif(STBe='1' and stbe_live='1' and HOLD='0')then	--the clock Clat takes the command
+				ssts<='0';
+			end if;
+		end if;
+	end process;
 	fast<='0';
 	
 	rtc	:rtcbody generic map(clkfreq) port map(

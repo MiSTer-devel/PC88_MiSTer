@@ -68,7 +68,12 @@ module cmt_play #(
 	output            space,
 	output            t88_done,
 	output            t88_bad_tag,
-	output            t88_speed_1200
+	output            t88_speed_1200,
+
+	// HOLD is 1 while the machine is saved or loaded: every register keeps its value, so the
+	// tape pauses and goes on afterwards. The tape itself is not in the save. HOLD goes up only
+	// with no SD transfer under way, and a mount that comes meanwhile is given after it.
+	input             HOLD
 );
 
 wire [7:0] fbyte;
@@ -94,7 +99,9 @@ cmt_fmt cmt_fmt_i
 	.sd_buff_dout(sd_buff_dout),
 	.sd_buff_wr(sd_buff_wr),
 
-	.is_t88(is_t88)
+	.is_t88(is_t88),
+
+	.HOLD(HOLD)
 );
 
 cmt_file cmt_file_i
@@ -119,7 +126,9 @@ cmt_file cmt_file_i
 	.dout_ack(file_ack),
 	.eof(eof),
 	.no_file(no_file),
-	.mnt_apply(mnt_apply)
+	.mnt_apply(mnt_apply),
+
+	.HOLD(HOLD)
 );
 
 // The .t88 parser turns GAP, SPACE and MARK into waits; cmt_serial holds txd at mark meanwhile.
@@ -146,7 +155,9 @@ cmt_t88 #(.TICK_CLK(TICK_CLK)) cmt_t88_i
 	.carrier(carrier),
 	.space(space),
 	.done(t88_done),
-	.bad_tag(t88_bad_tag)
+	.bad_tag(t88_bad_tag),
+
+	.HOLD(HOLD)
 );
 
 // .cmt bypasses the parser.
@@ -173,7 +184,9 @@ cmt_serial cmt_serial_i
 	.din_ack(ser_ack),
 
 	.txd(txd),
-	.busy(ser_busy)
+	.busy(ser_busy),
+
+	.HOLD(HOLD)
 );
 
 endmodule

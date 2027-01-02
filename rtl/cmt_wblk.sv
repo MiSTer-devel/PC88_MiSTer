@@ -107,7 +107,12 @@ module cmt_wblk #(
 	output reg        stop_src,
 	// status message, one-clock pulse; the top level maps codes to text
 	output reg        ev_req,
-	output reg  [3:0] ev_code
+	output reg  [3:0] ev_code,
+	// HOLD is 1 while the machine is saved or loaded: every register keeps its value, so the
+	// tape pauses and goes on afterwards. The tape itself is not in the save. HOLD goes up only
+	// with no recording session open, the last one written out and no SD transfer under way,
+	// and a mount that comes meanwhile is given after it.
+	input             HOLD
 );
 
 localparam [3:0] EV_REC     = 4'd0,   // started
@@ -212,10 +217,11 @@ assign din_ack = take;
 reg        mem_we;
 reg [9:0]  mem_wa;
 reg [7:0]  mem_wd;
-always @(posedge clk) if (mem_we) mem[mem_wa] <= mem_wd;
-always @(posedge clk) dout_r <= mem[{sface, sd_buff_addr}];
+always @(posedge clk) if (!HOLD && mem_we) mem[mem_wa] <= mem_wd;
+always @(posedge clk) if (!HOLD) dout_r <= mem[{sface, sd_buff_addr}];
 
 always @(posedge clk) begin
+	if (!HOLD) begin
 	reg [3:0] refuse;
 	reg       ok;
 
@@ -514,6 +520,7 @@ always @(posedge clk) begin
 			default: st <= S_IDLE;
 			endcase
 		end
+	end
 	end
 end
 

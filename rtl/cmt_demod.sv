@@ -40,7 +40,10 @@ module cmt_demod #(
 	// one clock at each edge that closes a half period of a mark or of a space; none
 	// after silence
 	output reg tone_mark = 1'b0,
-	output reg tone_space = 1'b0
+	output reg tone_space = 1'b0,
+	// HOLD is 1 while the machine is saved or loaded: every register keeps its value and goes
+	// on afterwards. What the recorder plays meanwhile is lost. The tape is not in the save.
+	input             HOLD
 );
 
 // A mark's half period is CLK_HZ/4800 (4166 clocks at 20 MHz) and a space's is CLK_HZ/2400
@@ -62,6 +65,7 @@ reg          pend_val;
 reg          pend_act;
 
 always @(posedge clk) begin
+	if (!HOLD) begin
 	if (reset) begin
 		cnt      <= 0;
 		level_d  <= level;
@@ -118,6 +122,7 @@ always @(posedge clk) begin
 				pend_act <= 1'b0;
 			end
 		end
+	end
 	end
 end
 
