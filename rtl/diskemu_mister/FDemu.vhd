@@ -619,6 +619,8 @@ begin
 	-- data rate follow sysclk exactly
 	bitlenrf<=	cellf4000	when selfdmode(1)='0' else cellf2000;
 	bitlenrm<=	cellf2000	when selfdmode(1)='0' else cellf1000;
+	-- wsftfm's count is then always even, and the save leaves out its bit 0 (ss_index_pkg, SS_DEMU_KEEP)
+	assert cellf4000 mod 2=0 and cellf2000 mod 2=0 report "FDemu: the FM bit cells must be even (SS_DEMU_KEEP)" severity failure;
 	wsftfm	:sftfrac generic map(cellf4000) port map(bitlenrf,modsftfm,clk,rstn,HOLD=>HOLD,REG=>REG(463 downto 432),DIRSet=>DIRSet,DIR=>DIR(463 downto 432));
 	wsftmfm	:sftfrac generic map(cellf4000) port map(bitlenrm,modsftmfm,clk,rstn,HOLD=>HOLD,REG=>REG(495 downto 464),DIRSet=>DIRSet,DIR=>DIR(495 downto 464));
 	

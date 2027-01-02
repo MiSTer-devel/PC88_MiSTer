@@ -16,6 +16,7 @@ This is the port of the [PC8801 MKII SR](http://fpga8801.seesaa.net/category/212
 * Beeper, including the extended beep (port 40h bit 7) that CMD SING and some early games use for music
 * Mouse support (Changed between Mouse and Joypad on the OSD)
 * Tape (CMT): loading from .t88 and .cmt images or from the ADC of the analog I/O board, and saving to .t88 images
+* Savestates: 4 slots, saved to the SD card (Main_MiSTer unstable builds from 2026-12-29)
 
 ## Installation
 Copy the PC88_\*.rbf file to the root of the SD card. Create a **PC8801** folder on the root/games of the card, and place PC8801 floppies (\*.D88) inside this folder. 
@@ -138,6 +139,28 @@ on a real tape. To load it back, set Tape Record to Off, wait for "Tape: saved" 
 select the image again and load as usual. After a reset, select the image again before
 recording. When recording cannot start or has to stop (a read-only or .cmt image, an image that
 is too small or full), the OSD says why.
+
+## Savestates
+
+There are 4 slots. Use Save state and Restore state on the OSD, or set Savestate keys to On and use the keyboard:
+
+- Alt+F1 to Alt+F4: save to slot 1 to 4
+- F1 to F4: restore slot 1 to 4
+
+Savestate keys is Off by default because F1 to F4 are also f.1 to f.4 of the PC-8801, which still gets them when it is On. If they do nothing after an Alt key was held while the OSD opened, press and release that Alt once.
+
+The states are stored in `savestates/PC8801` as `<name>_1.ss` to `<name>_4.ss`, named after the disk image in FDD0, or the one in FDD1 while FDD0 is empty. When there is no `<name>_1.ss`, slot 1 is read from `<name>.ss`. Ejecting a disk does not change the name, and images with the same file name in different folders share their states. A disk has to be inserted to save or restore.
+
+**Restoring a state does not restore the disks.** The machine goes back to the moment of the save, but the D88 files stay as they are now, with everything written since. A game saved to disk after the state was made is still there. If a program keeps a file list or free space in memory, it can be out of date after a restore, and writing to the disk then can damage files made since the save. The core tells disks apart only by their name, type and first track, so also check that you did not insert another copy of the same disk. Keep a copy of disks that matter.
+
+The tape is not restored either.
+
+- After a game writes to a disk, the core takes some seconds to write it to the SD card. Wait for that before you save a state, or a restore can say later that the disks do not match. If the OSD says "Savestate: busy", nothing was changed; try again a little later. Once a tape recording has started, saving is busy until Tape Record is set to Off.
+- "Savestate: update MiSTer main" means that the Main_MiSTer build is too old for savestates. "Savestate: sound not saved" means that the core lost track of the sound chip; saving works again after a reset or a restore.
+- After saving a state, wait a few seconds before you insert another disk, save to the same slot again or turn the power off. The .ss file is written shortly after the save, and it can be lost or damaged if one of these comes first. Also wait a few seconds after inserting a disk before you save or restore, and do not change disks or tapes during either: the state in that slot can be lost or replaced, and a restore can end in a reset.
+- To restore, insert the same disks as when saving, use the same ROM files and set Tape Record to Off. Otherwise the OSD says "Savestate: disks do not match", "Savestate: other ROM files" or "Savestate: Tape Record is On" and nothing is changed. If Tape Record is switched On while a restore is copying, nothing is recorded until you set it to Off and On again or reset the machine.
+- The other OSD settings may differ from those at the save. RAM and Video timing stay as they were at the save until the next reset, and the rest are used as they are on the OSD now. If a game hangs, restarts or sounds wrong because Mode, Speed or Sound Board is not what it was started with, set it back and restore again.
+- A core update can make older states unusable. The OSD then says "Savestate: other version". Use the game's own save for anything you want to keep.
 
 ## Video timing
 

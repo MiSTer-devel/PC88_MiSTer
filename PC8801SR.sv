@@ -22,11 +22,33 @@ module emu
 (
 	`include "sys/emu_ports.vh"
 );
+// Savestates (rtl/savestate/ss_ctl.sv): the controller on rclk with
+// four slots in DDR3, the word bus of the machine's parts and the memory port of its block RAMs
+`include "rtl/savestate/ss_index.vh"
+wire        ss_hold, ss_wr, ss_wdef, ss_replay, ss_reload;
+wire  [9:0] ss_adr;
+wire [63:0] ss_wdata, ss_rdata_r, ss_rdata_c;
+wire        ss_mbusy, ss_refuse, ss_fzsnd, ss_fzbnd, ss_fzce, ss_fzpbusy, ss_fzpacc, ss_fzidle, ss_fzdisk, ss_ok;
+wire        ss_mreq, ss_mwr, ss_mack, ms_req, ms_ack;
+wire [23:0] ss_madr;
+wire [15:0] ss_mwdat, ss_mrdat, ms_rdat;
+wire  [8:0] ss_dk;
+wire [31:0] ss_dsig;
+wire  [4:0] ss_cc;
+wire        ss_rstok;
+wire        ss_cfgok;
+wire [23:0] ss_fdeadr;
+wire        ss_loading;	// a load is copying
+wire        ss_busy, ss_err, ss_info_req;	// the controller: busy with a request, the last one failed
+wire  [7:0] ss_info;
+wire  [1:0] ss_kslot, ss_kosd;	// the keys (ss_keys.sv)
+wire        ss_kset, ss_ksave, ss_kload;
+
 ///////// Default values for ports not used in this core /////////
 
 assign {UART_RTS, UART_DTR} = 0;
 assign {SD_SCK, SD_MOSI, SD_CS} = 'Z;
-assign {DDRAM_CLK, DDRAM_BURSTCNT, DDRAM_ADDR, DDRAM_DIN, DDRAM_BE, DDRAM_RD, DDRAM_WE} = '0;  
+assign DDRAM_CLK = clk_ram;	// savestates: ss_ctl below
 
 assign VGA_F1 = 0;
 wire video24k; // 24kHz or 15kHz video timing, taken at reset
@@ -43,14 +65,14 @@ assign UART_TXD = 0;
 
 //////////////////////////////////////////////////////////////////
 wire mist_active = |dsk_rd[2:0] || |dsk_wr[2:0];   // before the arbiter, so a waiting disk request still lights it
-assign LED_USER  = disk_led;
+assign LED_USER  = disk_led | ss_busy | ss_err;	// savestates: saving or loading, or it failed
 assign LED_DISK  = {1'b0, mist_active};
 
 wire [1:0] ar = status[2:1];
 
 `include "build_id.v" 
 parameter CONF_STR = {
-	"PC8801;;",
+	"PC8801;SS3C000000:1000000;",
 	"-;",
 	"S0,D88,FDD0;",
 	"S1,D88,FDD1;",
@@ -89,6 +111,10 @@ parameter CONF_STR = {
 	"P2OD,Disk boot,Enable,Disable;",
 	"-;",
 	"R6,Reset;",
+	"O[62:61],Savestate Slot,1,2,3,4;",
+	"R[59],Save state (Alt+F1-F4);",
+	"R[60],Restore state (F1-F4);",
+	"O[58],Savestate keys,Off,On;",
 	"J,Fire 1,Fire 2;",
 	"I,",
 	"Tape: recording,",
@@ -100,7 +126,17 @@ parameter CONF_STR = {
 	"Tape: image is read-only,",
 	"Tape: not a .t88 image,",
 	"Tape: image too small,",
-	"Tape: unsupported serial mode;",
+	"Tape: unsupported serial mode,",
+	"Savestate: update MiSTer main,",
+	"Savestate: busy,",
+	"Savestate: no disk,",
+	"Savestate: failed,",
+	"Savestate: disks do not match,",
+	"Savestate: disk changed,",
+	"Savestate: sound not saved,",
+	"Savestate: other version,",
+	"Savestate: other ROM files,",
+	"Savestate: Tape Record is On;",
 	"V,v",`BUILD_DATE
 };
 
@@ -209,18 +245,21 @@ hps_io #(.CONF_STR(CONF_STR), .PS2DIV(600), .PS2WE(1), .VDNUM(5)) hps_io
 
 	.buttons(buttons),
 	.status(status),
+	// (the R options as 0: one read back while it is up would stay up)
+	.status_in({64'd0, status[63], ss_kosd, 2'b00, status[58:17], 2'b00, status[14:7], 1'b0, status[5:0]}),
+	.status_set(ss_kset),
 	.status_menumask({en400p}),
 
 	.sd_lba('{sd_lba,sd_lba,sd_lba,sd_lba,cmt_host_lba}),
-	.sd_rd(sd_rd),
-	.sd_wr(sd_wr),
+	.sd_rd(sd_rd & {5{~ss_hold}}),
+	.sd_wr(sd_wr & {5{~ss_hold}}),
 	.sd_ack(sd_ack),
 	.sd_buff_addr(sd_buff_addr),
 	.sd_buff_dout(sd_buff_dout),
 	.sd_buff_din('{sd_buff_din,sd_buff_din,sd_buff_din,sd_buff_din,cmt_buff_din}),
 	.sd_buff_wr(sd_buff_wr),
-	.info_req(cmt_info_req),
-	.info(cmt_info),
+	.info_req((cmt_info_req & ~ss_hold) | ss_info_req),
+	.info(ss_info_req ? ss_info : cmt_info),
  
 	.img_mounted(img_mounted),
 	.img_readonly(img_readonly),
@@ -260,6 +299,8 @@ always @(posedge clk_sys) begin
 end
 
 wire reset = buttons[1] | status[6];
+// the machine's reset: ss_ctl holds a reset off while a load runs and gives it after the load
+wire ss_rmach;
 ///////////////////////////////////////////////////
 
 wire [1:0] basicmode=~status[8:7];
@@ -330,10 +371,12 @@ wire [7:0] cmt_mode;   // 8251 mode written by the CPU
 // Writes are at least 1 us apart.
 reg [3:0] cmt_port30_s1 = 0, cmt_port30_s2 = 0, cmt_port30_s3 = 0, cmt_port30_s = 0;
 always @(posedge clk_sys) begin
+	if (!ss_hold) begin
 	cmt_port30_s1 <= {cmt_mton, cmt_bs, cmt_cds};
 	cmt_port30_s2 <= cmt_port30_s1;
 	cmt_port30_s3 <= cmt_port30_s2;
 	if (cmt_port30_s3 == cmt_port30_s2) cmt_port30_s <= cmt_port30_s3;
+	end
 end
 
 wire tape_motor = cmt_port30_s[3];      // 30h bit3
@@ -365,12 +408,22 @@ cmt_demod #(.CLK_HZ(CLK_SYS_HZ)) tape_demod
 	.rxd(tape_rxd),
 	.tone_mark(tape_mark),
 	.tone_space(tape_space),
-	.HOLD(1'b0)
+	.HOLD(ss_hold)
 );
 
 // Tape image playback (SD slot 4 -> 8251 RxD) and recording (8251 TxD -> SD slot 4).
-wire cmt_rst_n = reset_n & ~reset;
-wire cmt_rec_on = status[14];   // OSD "Tape Record"
+wire cmt_rst_n = reset_n & ~ss_rmach;
+// OSD "Tape Record". Switched On while a load copies, it does nothing until it is Off once or the machine is
+// reset: a state saved with the motor on would start a recording over the image. (ss_load_d: also when it is
+// switched On on the edge the machine runs on)
+reg  cmt_rec_lock = 1'b0;
+reg  ss_load_d = 1'b0;
+wire cmt_rec_on = status[14] & ~cmt_rec_lock & ~ss_load_d;
+always @(posedge clk_sys) begin
+	ss_load_d <= ss_loading;
+	if (!status[14] | !cmt_rst_n)        cmt_rec_lock <= 1'b0;
+	else if (ss_loading | ss_load_d)     cmt_rec_lock <= 1'b1;
+end
 
 // The frame shape comes from the mode the CPU wrote, so the image is sent the way the
 // program expects to receive it.
@@ -390,20 +443,35 @@ localparam [10:0] CMT_DIV_9600 = 11'(CMT_SYSCLK_HZ/(2*CMT_OVERSAMP*9600) - 1);
 localparam [10:0] CMT_DIV_1200 = 11'(CMT_SYSCLK_HZ/(2*CMT_OVERSAMP*1200) - 1);
 localparam [10:0] CMT_DIV_600  = 11'(CMT_SYSCLK_HZ/(2*CMT_OVERSAMP*600)  - 1);
 
+// The mount notices of the drives and the tape, held over a freeze of the machine (ss_mnt): its
+// receivers take them only after the freeze, the tape also only out of a reset of the machine.
+wire  [2:0] mnt_x;
+wire [63:0] size_x;
+wire        ro_x;
+wire  [1:0] mnt_held;
+ss_mnt ss_mnt(.clk(clk_sys), .hold(ss_hold), .ok(cmt_rst_n), .mnt_in({img_mounted[4], img_mounted[1:0]}),
+	.size_in(img_size), .ro_in(img_readonly[0]), .mnt_out(mnt_x), .size_out(size_x), .ro_out(ro_x), .held(mnt_held));
+
 // img_mounted can stay high for a while; cmt_file wants a single-clock pulse.
 // MiSTer signals an eject with a size of 0. A reset keeps the image in (cmt_file rewinds it).
 reg cmt_mnt_d   = 1'b0;
 reg cmt_present = 1'b0;
-wire cmt_mnt_pulse = img_mounted[4] & ~cmt_mnt_d;
+wire cmt_mnt_pulse = mnt_x[2] & ~cmt_mnt_d;
 always @(posedge clk_sys) begin
+	if (!ss_hold) begin
 	if (!cmt_rst_n) cmt_mnt_d <= 1'b0;
-	else            cmt_mnt_d <= img_mounted[4];
-	if (cmt_rst_n && cmt_mnt_pulse) cmt_present <= |img_size;
+	else            cmt_mnt_d <= mnt_x[2];
+	if (cmt_rst_n && cmt_mnt_pulse) cmt_present <= |size_x;
+	end
 end
 
 wire cmt_txd, cmt_ser_busy, cmt_cap_busy;
 wire cmt_mark, cmt_space;   // a .t88 MARK or SPACE is playing
 wire cmt_play_run, cmt_rec_run, cmt_rec_active;
+wire cmt_rec_busy;          // the recorder still has blocks to write, also after Tape Record goes off
+// The tape is only paused by a savestate, not saved. A freeze waits until a recording is on the
+// card: a mount during the freeze would discard what is left of it.
+wire cmt_quiet = ~cmt_rec_active & ~cmt_cap_busy & ~cmt_rec_busy;
 
 // Playback and recording are exclusive; Tape Record selects which one the motor runs.
 cmt_deck cmt_deck_i
@@ -418,7 +486,7 @@ cmt_deck cmt_deck_i
 	.tape_run(),
 	.rec_run(cmt_rec_run),
 	.rec_active(cmt_rec_active),
-	.HOLD(1'b0)
+	.HOLD(ss_hold)
 );
 
 // The serializer finishes the byte it is sending after the motor stops, and the capture
@@ -441,6 +509,7 @@ reg       cmt_fmt_pen_h  = 1'b0;
 reg       cmt_fmt_podd_h = 1'b0;
 reg [1:0] cmt_fmt_stop_h = 2'd2;
 always @(posedge clk_sys) begin
+	if (!ss_hold) begin
 	if (!cmt_rst_n) begin
 		cmt_baud_hold  <= 1'b0;
 		cmt_tx_hold    <= 1'b0;
@@ -456,6 +525,7 @@ always @(posedge clk_sys) begin
 		cmt_fmt_pen_h  <= cmt_parity_en;
 		cmt_fmt_podd_h <= cmt_parity_odd;
 		cmt_fmt_stop_h <= cmt_stop_bits;
+	end
 	end
 end
 
@@ -504,11 +574,13 @@ wire dcd_mark  = cmt_line_mark ? cmt_run_frame & img_mark  : tape_mark;
 wire dcd_space = cmt_line_mark ? cmt_run_frame & img_space : tape_space;
 reg  dcd_hold = 1'b0, cmt_dcd = 1'b0, tape_run_d = 1'b0;
 always @(posedge clk_sys) begin
+	if (!ss_hold) begin
 	tape_run_d <= tape_run;
 	if (!tape_run_d)    dcd_hold <= ~tape_cds;
 	else if (dcd_mark)  dcd_hold <= 1'b1;
 	else if (dcd_space) dcd_hold <= 1'b0;
 	cmt_dcd <= tape_run & dcd_hold;
+	end
 end
 
 // diskemu takes the shared sd_buff_wr without looking at its ack, so tape and disk
@@ -534,7 +606,7 @@ cmt_arb cmt_arb_i
 
 	.own_disk(own_disk),
 	.own_tape(own_tape),
-	.HOLD(1'b0)
+	.HOLD(ss_hold)
 );
 
 wire [31:0] cmt_play_lba;
@@ -548,7 +620,7 @@ cmt_play #(.TICK_CLK(CMT_SYSCLK_HZ/4800)) cmt_play_i
 	.run(cmt_run),
 
 	.mounted(cmt_mnt_pulse),
-	.img_size(img_size),
+	.img_size(size_x),
 
 	.sd_lba(cmt_play_lba),
 	.sd_rd(cmt_play_rd),
@@ -575,7 +647,7 @@ cmt_play #(.TICK_CLK(CMT_SYSCLK_HZ/4800)) cmt_play_i
 	.t88_done(),
 	.t88_bad_tag(),
 	.t88_speed_1200(cmt_t88_speed1200),
-	.HOLD(1'b0)
+	.HOLD(ss_hold)
 );
 
 // Recording: the 8251's transmit line is captured byte by byte and written to the mounted
@@ -595,6 +667,7 @@ cmt_rec #(.TICK_CLK(CMT_SYSCLK_HZ/4800), .FLUSH_CLK(CMT_SYSCLK_HZ)) cmt_rec_i
 	.parity_en(cmt_fmt_pen_h),
 	.parity_odd(cmt_fmt_podd_h),
 	.cap_busy(cmt_cap_busy),
+	.busy(cmt_rec_busy),
 
 	.rec_run(cmt_rec_run & cmt_mode_ok),
 	.rec_active(cmt_rec_active),
@@ -603,8 +676,8 @@ cmt_rec #(.TICK_CLK(CMT_SYSCLK_HZ/4800), .FLUSH_CLK(CMT_SYSCLK_HZ)) cmt_rec_i
 	.mode_ok(cmt_mode_ok),
 
 	.mounted(cmt_mnt_pulse),
-	.img_size(img_size),
-	.img_ro(img_readonly[0]),
+	.img_size(size_x),
+	.img_ro(ro_x),
 
 	.play_lba(cmt_play_lba),
 	.play_rd(cmt_play_rd),
@@ -621,7 +694,7 @@ cmt_rec #(.TICK_CLK(CMT_SYSCLK_HZ/4800), .FLUSH_CLK(CMT_SYSCLK_HZ)) cmt_rec_i
 
 	.ev_req(cmt_ev_req),
 	.ev_code(cmt_ev_code),
-	.HOLD(1'b0)
+	.HOLD(ss_hold)
 );
 
 // INFO_BASE is the position of the first tape line in the "I," list of CONF_STR.
@@ -633,7 +706,7 @@ cmt_ev #(.INFO_BASE(8'd1)) cmt_ev_i
 	.ev_code(cmt_ev_code),
 	.info_req(cmt_info_req),
 	.info(cmt_info),
-	.HOLD(1'b0)
+	.HOLD(ss_hold)
 );
 
 PC88MiSTer PC88_top
@@ -676,9 +749,10 @@ PC88MiSTer PC88_top
 	.pJoyA(joyA),
 	.pJoyB(joyB),
 
-	.mist_mounted(img_mounted[3:0]),
+	.mist_mounted({img_mounted[3:2], mnt_x[1:0]}),
 	.mist_readonly(img_readonly),
-	.mist_imgsize(img_size),
+	.mist_imgsize(size_x),
+	.mist_held(mnt_held),
 
 	.mist_lba(sd_lba),
 	.mist_rd(dsk_rd),
@@ -719,10 +793,18 @@ PC88MiSTer PC88_top
 	.pCOM_RxD(cmt_rxd),
 	.pCOM_TxD(cmt_txd_8251),
 
+	.ss_hold(ss_hold), .ss_adr(ss_adr), .ss_wdata(ss_wdata), .ss_wr(ss_wr), .ss_wdef(ss_wdef),
+	.ss_replay(ss_replay), .ss_rdata_r(ss_rdata_r), .ss_rdata_c(ss_rdata_c), .ss_busy(ss_mbusy), .ss_refuse(ss_refuse),
+	.ss_fzsnd(ss_fzsnd), .ss_fzbnd(ss_fzbnd), .ss_fzce(ss_fzce), .ss_fzpbusy(ss_fzpbusy), .ss_fzpacc(ss_fzpacc), .ss_fzidle(ss_fzidle), .ss_fzdisk(ss_fzdisk), .ss_ok(ss_ok),
+	.ss_mreq(ss_mreq), .ss_mwr(ss_mwr), .ss_madr(ss_madr), .ss_mwdat(ss_mwdat), .ss_mrdat(ss_mrdat), .ss_mack(ss_mack),
+	.ss_reload(ss_reload), .ms_req(ms_req), .ms_rdat(ms_rdat), .ms_ack(ms_ack),
+	.ss_dk(ss_dk), .ss_dsig(ss_dsig), .ss_clkcount(ss_cc), .ss_rstok(ss_rstok),
+	.ss_cfgok(ss_cfgok), .ss_fdeadr(ss_fdeadr),
+
 	.pSnacKbEn(cSnacKb),
 	.pSnacKbRxd(USER_IN[0]),
 
-	.rstn(reset_n & ~reset)
+	.rstn(reset_n & ~ss_rmach)
 );
 
 wire ldr_ack;
@@ -741,6 +823,16 @@ wire ldr_in1 = ~|ioctl_addr[24:19];	// within the 512KB of the dictionary
 reg ldr_jisyo = 0;
 reg jisyo_last = 0;
 reg jisyo_over = 0;
+// The CRC-32 of the bytes of the ROMs taken (boot.rom or the BIOS ROM, and the dictionary): a savestate holds it
+// and is not loaded on other ROMs.
+reg [31:0] ldr_crc = 32'hFFFFFFFF;
+function automatic [31:0] crc8(input [31:0] c, input [7:0] d);
+	integer i;
+	begin
+		crc8 = c;
+		for (i = 7; i >= 0; i = i - 1) crc8 = {crc8[30:0], 1'b0} ^ ((crc8[31] ^ d[i]) ? 32'h04C11DB7 : 32'd0);
+	end
+endfunction
 always @(posedge clk_sys) begin
 	reg old_ack, old_download;
 
@@ -754,6 +846,7 @@ always @(posedge clk_sys) begin
 	// send boot.rom then), and the dictionary ROM of the MA chosen in the OSD
 	// (FC1: index 1 in the low 6 bits, the extension number above them).
 	if(ioctl_wr & ~ldr_done & (ldr_idx0 | (ldr_idx1 & ldr_in1))) begin
+		ldr_crc <= crc8(ldr_crc, ioctl_dout);
 		ldr_wr <= 1;
 		ldr_addr <= {ldr_idx1, ioctl_addr[18:0]};
 		ldr_dout <= ioctl_dout;
@@ -762,12 +855,17 @@ always @(posedge clk_sys) begin
 	if(~old_download & ioctl_download & ldr_idx1) begin
 		jisyo_last <= 0;
 		jisyo_over <= 0;
+		if(~ldr_done) ldr_crc <= 32'hFFFFFFFF;
 	end
 	if(ioctl_wr & ~ldr_done & ldr_idx1) begin
 		if(~ldr_in1) jisyo_over <= 1;
 		if(ioctl_addr == 25'h7FFFF) jisyo_last <= 1;
 	end
-	if(old_download & ~ioctl_download & ldr_idx1 & ~ldr_done) ldr_jisyo <= jisyo_last & ~jisyo_over;
+	// (it comes before boot.rom or the BIOS ROM, so a file not used is taken out of the CRC by starting it again)
+	if(old_download & ~ioctl_download & ldr_idx1 & ~ldr_done) begin
+		ldr_jisyo <= jisyo_last & ~jisyo_over;
+		if(~jisyo_last | jisyo_over) ldr_crc <= 32'hFFFFFFFF;
+	end
 
 	// Done only when the last write is acknowledged. Until then LOADER_OE keeps
 	// the loader on the SDRAM port, so the last byte is not lost.
@@ -841,6 +939,40 @@ gamma_fast gamma
     .VSync_out(VGA_VS),
     .DE_out(vga_de),
     .RGB_out({VGA_R,VGA_G,VGA_B})
+);
+
+// Savestates: the keys and the controller. The tape is not in the save: ss_hold only pauses it.
+// A save or a load is refused while the disk emulator loads or writes back an image and while a recording
+// session is open (dk[8]: busy). After Tape Record goes Off, one waits for the end of the byte being captured.
+
+ss_keys ss_keys(.clk(clk_sys), .ps2_key(ps2_key[10:0]), .status_slot(status[62:61]), .busy(ss_busy),
+	.defer(reset | ss_rmach | status[59] | status[60]), .enable(status[58]), .slot(ss_kslot), .osd_slot(ss_kosd),
+	.slot_set(ss_kset), .req_save(ss_ksave), .req_load(ss_kload));
+
+// What tells the ROMs of a savestate from others (word 3): whether the dictionary ROM is used, and the CRC of the
+// ROMs. The OSD settings may differ on a load: RAM and Video timing, taken at the machine's reset, come back with the
+// save until the next one, and the others go on as they are on the OSD.
+wire [63:0] ss_roms = {31'd0, ldr_jisyo, ldr_crc};
+
+ss_ctl #(.NREG(SS_NREG), .RB(SS_RB), .RW(SS_RW), .RC(SS_RC), .R2(SS_R2),
+	.NMAREA(SS_NMAREA), .MID(SS_MID), .MVER(SS_MVER), .MLEN(SS_MLEN),
+	.FDB_B(SS_FDB_B), .FDB_N(SS_FDB_N), .FDB_K(SS_FDB_K), .FDB_RD(SS_FDB_RD), .FDB_AD(SS_FDB_AD)) ss_ctl
+(
+	.clk(clk_ram), .clk21(clk_sys), .reset(reset), .rst_mach(ss_rmach),
+	.req_save(status[59] | ss_ksave), .req_load(status[60] | ss_kload), .slot(ss_kslot), .mnt(|img_mounted),
+	.loading(ss_loading), .busy(ss_busy), .err(ss_err), .info(ss_info), .info_req(ss_info_req),
+	.ss_ok(ss_ok), .sd_idle(~|sd_rd && ~|sd_wr && ~|sd_ack), .rst_ok(ss_rstok & reset_n & ~reset),
+	.dk({ss_dk[8] | cmt_rec_active, ss_dk[7:0]}), .dsig(ss_dsig), .clkcount(ss_cc),
+	.fz_bnd(ss_fzbnd), .fz_ce(ss_fzce), .fz_snd(ss_fzsnd), .fz_pbusy(ss_fzpbusy), .fz_pacc(ss_fzpacc),
+	.fz_idle(ss_fzidle & cmt_quiet), .fz_disk(ss_fzdisk & cmt_quiet),
+	.roms(ss_roms), .rec(status[14]), .cfg_ok(ss_cfgok), .fde_adr(ss_fdeadr),
+	.ss_hold(ss_hold), .ss_adr(ss_adr), .ss_wdata(ss_wdata), .ss_wr(ss_wr), .ss_wdef(ss_wdef),
+	.ss_replay(ss_replay), .ss_reload(ss_reload), .ss_rdata_r(ss_rdata_r), .ss_rdata_c(ss_rdata_c),
+	.ss_busy(ss_mbusy), .ss_refuse(ss_refuse),
+	.ss_mreq(ss_mreq), .ss_mwr(ss_mwr), .ss_madr(ss_madr), .ss_mwdat(ss_mwdat), .ss_mrdat(ss_mrdat), .ss_mack(ss_mack),
+	.ms_req(ms_req), .ms_rdat(ms_rdat), .ms_ack(ms_ack),
+	.DDRAM_BUSY(DDRAM_BUSY), .DDRAM_BURSTCNT(DDRAM_BURSTCNT), .DDRAM_ADDR(DDRAM_ADDR), .DDRAM_DOUT(DDRAM_DOUT),
+	.DDRAM_DOUT_READY(DDRAM_DOUT_READY), .DDRAM_RD(DDRAM_RD), .DDRAM_DIN(DDRAM_DIN), .DDRAM_BE(DDRAM_BE), .DDRAM_WE(DDRAM_WE)
 );
 
 endmodule

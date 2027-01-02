@@ -2,6 +2,10 @@ set_global_assignment -name SOURCE_FILE /Doc/ROM_address.xls
 set_global_assignment -name TEXT_FILE /Doc/readme_MiSTer.txt
 set_global_assignment -name BINARY_FILE rtl/Font/graphfont.bin
 set_global_assignment -name VHDL_FILE rtl/addressmap_MiSTer_pkg.vhd
+set_global_assignment -name VHDL_FILE rtl/savestate/ss_index_pkg.vhd
+set_global_assignment -name VHDL_FILE rtl/savestate/ss_vec.vhd
+set_global_assignment -name VHDL_FILE rtl/savestate/ss_t80rf.vhd
+set_global_assignment -name VHDL_FILE rtl/savestate/ss_vwin.vhd
 set_global_assignment -name VERILOG_FILE build_id.v
 set_global_assignment -name QIP_FILE rtl/pll.qip
 set_global_assignment -name VERILOG_FILE sys/pll_hdmi/pll_hdmi_0002.v -library pll_hdmi
@@ -69,6 +73,10 @@ set_global_assignment -name QIP_FILE rtl/sound/jt03.qip
 set_global_assignment -name QIP_FILE rtl/sound/jt49.qip
 set_global_assignment -name QIP_FILE rtl/sound/jt08.qip
 set_global_assignment -name VERILOG_FILE rtl/sound/jtopna.v
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/savestate/opn_ss.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/savestate/ss_ctl.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/savestate/ss_keys.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/savestate/ss_mnt.sv
 set_global_assignment -name QIP_FILE rtl/sound/OPN/RHYTHM/RHYTHM_ROM.qip
 set_global_assignment -name HEX_FILE rtl/diskemu_mister/sramdefault.hex
 set_global_assignment -name VHDL_FILE rtl/diskemu_mister/wrotecont.vhd
@@ -168,6 +176,7 @@ set_global_assignment -name VHDL_FILE rtl/TDMAREGS.vhd
 set_global_assignment -name VHDL_FILE rtl/rampalette.vhd
 set_global_assignment -name VHDL_FILE rtl/KANJIROM.vhd
 set_global_assignment -name VHDL_FILE rtl/INTCONTS.vhd
+set_global_assignment -name VHDL_FILE rtl/intsync.vhd
 set_global_assignment -name VHDL_FILE rtl/FDtiming.vhd
 set_global_assignment -name VHDL_FILE rtl/IO_DETAC.vhd
 set_global_assignment -name VHDL_FILE rtl/FECcont.vhd

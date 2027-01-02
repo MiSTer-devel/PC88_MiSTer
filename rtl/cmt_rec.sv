@@ -84,6 +84,9 @@ module cmt_rec #(
 	// a byte is being captured; like cmt_serial's busy, it keeps the USART on the tape rate
 	// (instead of falling back to the RS-232C rate) when the motor stops mid-frame
 	output            cap_busy,
+	// a recording is open or its last blocks are not on the card yet (also the format probe);
+	// stays up after rec_active drops, until the last write has ended
+	output            busy,
 	// HOLD is 1 while the machine is saved or loaded: every register keeps its value, so the
 	// tape pauses and goes on afterwards. The tape itself is not in the save. HOLD goes up only
 	// with no recording session open, the last one written out and no SD transfer under way,
@@ -155,6 +158,7 @@ cmt_fmt u_fmt (
 wire [31:0] r_lba;
 wire        r_rd, r_wr, r_busy;
 wire        r_ack;
+assign      busy = r_busy;
 
 cmt_wblk #(.FLUSH_CLK(FLUSH_CLK)) u_wblk (
 	.clk(clk), .rst_n(rst_n),
